@@ -52,7 +52,10 @@ $logPath = Join-Path $runDir 'transcript.log'
 function Log([string]$line) {
     $ts = [DateTime]::UtcNow.ToString('HH:mm:ss')
     $msg = "[{0}] {1}" -f $ts, $line
-    Write-Output $msg
+    # Write straight to the console host (stdout), never the PowerShell success
+    # stream: callers capture function return values (paths, result hashtables)
+    # and pipeline output from Log would corrupt them.
+    [Console]::Out.WriteLine($msg)
     Add-Content -Path $logPath -Value $msg -Encoding UTF8
 }
 
