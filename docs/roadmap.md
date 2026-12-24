@@ -55,31 +55,39 @@ a pristine base.
 - **Exit criteria met:** `./vmctl reset && ./vmctl health` succeeds unattended;
   original VM still `started`.
 
-### Phase 1 — Guest toolchain, baseline capture, read-only inventory
+### Phase 1 — Guest toolchain, baseline capture, read-only inventory (DONE, 2026-12-24)
 
 Goal: be able to compile and run our own code in the work guest and capture a
 complete before/after identifier snapshot.
 
-- Decide how to get a compiler into the work VM. Options:
-  1. Install Visual Studio Build Tools + Windows SDK/WDK for ARM64 inside a
-     work clone (disk: guest has ~33 GB free; VS Build Tools + SDK is several
-     GB). Keep installs out of the base unless a deliberate base-image decision
-     is made; a reusable "dev" VM is not allowed under the 2-VM disk budget.
-  2. Cross-compile host-side with clang/LLVM or `zig cc` for aarch64-windows
-     (user-mode only unless we set up WDK libraries) and push binaries.
-  3. Use PowerShell 5.1 `Add-Type` (C# compiled on the guest) for quick
-     user-mode prototypes with no toolchain install.
-- Compile `lab/Inventory.cpp` for Windows ARM64 (MSVC or clang-cl + Windows SDK
-  headers; it only uses `GetSystemFirmwareTable('RSMB')`). Verify `--self-test`
-  and `--fixture`; compare firmware table type counts with Windows observations.
-- Write a baseline capture script (`Get-ComputerInfo`-free, targeted):
-  MachineGuid, HardwareProfile GUIDs, volume serials/GUIDs, disk serials, NIC
-  MAC/ARP, SMBIOS UUID/serial, GPU info, TPM state. Store before/after JSON in
-  `runs/`.
-- Fill `LAB-01`..`LAB-06`, `LAB-08` (health baseline, repeatability, restarts,
-  cold boots, absent vendor hardware).
-- **Exit:** reproducible guest build; baseline JSON captured across a reset;
-  matrix rows updated with evidence.
+- **Toolchain decision:** option 1, installed once into the golden base by
+  `lab/provision-toolchain.ps1` so every `vmctl reset` clone inherits it and no
+  separate "dev" VM is needed (fits the 2-VM disk budget). Installed with
+  Microsoft's official bootstrappers: VS 2022 Build Tools 17.14.38010.16
+  (MSVC 14.44.35207, ARM64 + x64 + x86), Windows 11 SDK 10.0.26100.0, WDK
+  10.0.26100.6584; Windows Update services frozen (`Start=4`, `NoAutoUpdate=1`).
+  Cost: ~10.5 GB real host usage; guest free 23.4 GB. Evidence:
+  `runs/20261224T063859Z-provision-toolchain`, report
+  `C:\ProgramData\hwidlab\toolchain-report.json`.
+- `lab/build-inventory.ps1` compiles `lab/Inventory.cpp` with MSVC ARM64
+  (`/std:c++17 /W4 /WX /O2`) in the guest and runs `--self-test`, `--fixture`
+  and `--counts` ×10. Verified in base (also after reboot) and in reset work
+  clones; host Apple clang ASan+UBSan self-test/fixture also passes.
+- `lab/capture-baseline.ps1` + `vmctl capture-baseline` / `diff-baseline`
+  produce a read-only JSON snapshot (SMBIOS/computer, registry ProductId/
+  MachineGuid/hardware-profile GUID, volumes/disk serials/GUIDs, NIC MAC/IP,
+  ARP, GPU, CPU, memory, TPM, monitors, USB) and path-level diffs. Volatile
+  capture time, last boot time and ARP neighbor cache are ignored by default.
+- **Environment facts recorded:** QEMU/OVMF SMBIOS has Type 1 / chassis / 1
+  memory device, **no Type 2 baseboard** (`board:0`, `Win32_BaseBoard` fields
+  null), no WMI monitors; the SMBIOS Type 1 UUID is the UTM VM UUID and
+  changes on every reset; TPM WMI probe reports `unknown`/`TpmWmiException`.
+- `LAB-00`..`LAB-06` Pass, `LAB-08` Partial (virtual hardware only), `LAB-15`
+  Pass (dirty markers including MachineGuid removed by reset; only the
+  reset-assigned SMBIOS UUID differs afterwards).
+- **Exit criteria met:** reproducible guest build; baseline JSON captured across
+  resets (repeat capture identical; after reset identical except new clone
+  UUID); matrix rows updated with evidence.
 
 ### Phase 2 — User-mode / registry / volume identifiers
 

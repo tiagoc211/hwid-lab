@@ -16,6 +16,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__
+from .baseline import diff_baselines, format_value, load_baseline
 from .lab import (
     GuardError,
     Lab,
@@ -279,7 +280,7 @@ def clone_base(force: bool, stop_source_briefly: bool) -> None:
     result = lab.clone_base(force=force, stop_source_briefly=stop_source_briefly)
     click.echo(
         f"cloned '{result['source']}' ({result['source_status']}) -> '{result['base']}' "
-        f"| bundle {human_bytes(result['bundle_bytes'])} | host free {result['free_before_gib']:.1f} -> {result['free_after_gib']:.1f} GiB"
+        f"| mac {result['mac']} | bundle {human_bytes(result['bundle_bytes'])} | host free {result['free_before_gib']:.1f} -> {result['free_after_gib']:.1f} GiB"
         + (" | source restarted" if result.get("source_restarted") else "")
     )
 
@@ -463,6 +464,77 @@ def health(vm_key: str, out_path: Path | None) -> None:
         if result.timed_out:
             sys.exit(124)
         sys.exit(result.returncode or 1)
+
+
+@main.command("capture-baseline")
+@click.option("--vm", "vm_key", type=click.Choice(["work", "base"]), default="work", show_default=True)
+@click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Also save the JSON baseline here.")
+@click.option("--timeout", type=float, default=180, show_default=True)
+@handle_errors
+def capture_baseline(vm_key: str, out_path: Path | None, timeout: float) -> None:
+    """Push and run lab/capture-baseline.ps1; save and print the identifier JSON.
+
+    The JSON is stored in the run directory (baseline.json) and copied to
+    runs/last-baseline.json, plus --out when given. Stdout is pure JSON.
+    """
+    cfg = _cfg()
+    lab = Lab(cfg)
+    if not cfg.baseline_script.exists():
+        raise LabError(f"baseline script missing: {cfg.baseline_script}")
+    run_dir, result, _, _ = lab.run_ps_script(vm_key, cfg.baseline_script, timeout=timeout, label="capture-baseline")
+    out, err = result.text()
+    if err:
+        click.echo(err, nl=not err.endswith("\n"), err=True)
+    if result.ok:
+        try:
+            report = json.loads(out.lstrip("\ufeff"))
+        except json.JSONDecodeError as exc:
+            raise LabError(f"capture-baseline.ps1 output was not valid JSON: {exc}") from exc
+        if not isinstance(report, dict):
+            raise LabError("capture-baseline.ps1 output was not a JSON object")
+        payload = json.dumps(report, indent=2) + "\n"
+        (run_dir / "baseline.json").write_text(payload, encoding="utf-8")
+        (cfg.runs_dir / "last-baseline.json").write_text(payload, encoding="utf-8")
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(payload, encoding="utf-8")
+        click.echo(payload, nl=False)
+        click.echo(f"run: {run_dir}", err=True)
+    else:
+        _emit_result(out, "", run_dir=run_dir)
+        if result.timed_out:
+            sys.exit(124)
+        sys.exit(result.returncode or 1)
+
+
+@main.command("diff-baseline")
+@click.argument("before", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("after", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--include-volatile", is_flag=True, help="Include utc, os lastBootUTC and the arp neighbor cache.")
+@click.option("--json", "as_json", is_flag=True, help="Print changes as JSON.")
+@click.option("--exit-code", is_flag=True, help="Exit 1 when differences exist.")
+@handle_errors
+def diff_baseline(before: Path, after: Path, include_volatile: bool, as_json: bool, exit_code: bool) -> None:
+    """Compare two identifier baselines and list changed/added/removed paths."""
+    try:
+        old = load_baseline(before)
+        new = load_baseline(after)
+    except ValueError as exc:
+        raise LabError(str(exc)) from exc
+    changes = diff_baselines(old, new, include_volatile=include_volatile)
+    if as_json:
+        click.echo(json.dumps({"before": str(before), "after": str(after), "changes": changes}, indent=2))
+    elif not changes:
+        suffix = "" if include_volatile else " (volatile fields ignored: utc, os lastBootUTC, arp)"
+        click.echo(f"no differences{suffix}")
+    else:
+        table = Table("Path", "Before", "After", "Kind")
+        for ch in changes:
+            table.add_row(ch["path"], format_value(ch["before"]), format_value(ch["after"]), ch["kind"])
+        console.print(table)
+        click.echo(f"{len(changes)} difference(s)")
+    if exit_code and changes:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

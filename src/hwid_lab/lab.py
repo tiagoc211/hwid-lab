@@ -7,6 +7,7 @@ import ntpath
 import os
 import plistlib
 import re
+import secrets
 import shutil
 import subprocess
 import time
@@ -172,6 +173,10 @@ class LabConfig:
         return self.lab_dir / "Health.ps1"
 
     @property
+    def baseline_script(self) -> Path:
+        return self.lab_dir / "capture-baseline.ps1"
+
+    @property
     def keyless_vars_path(self) -> Path:
         """UTM's keyless UEFI variable-store template for ARM64 guests."""
         return self.utmctl.resolve().parent.parent / "Resources/qemu" / self.keyless_vars_template
@@ -280,11 +285,21 @@ def guard_clone_target(cfg: LabConfig, name: str) -> None:
 # UTM bundle config patching
 # ---------------------------------------------------------------------------
 
+def fresh_mac(exclude: set[str] | None = None) -> str:
+    """Generate a unique locally administered QEMU MAC address."""
+    excluded = {m.lower() for m in (exclude or set())}
+    while True:
+        mac = "52:54:00:" + ":".join(f"{b:02X}" for b in secrets.token_bytes(3))
+        if mac.lower() not in excluded:
+            return mac
+
+
 def patch_work_config(
     bundle_dir: Path,
     *,
     disable_secure_boot: bool = True,
     keyless_vars_template: Path | None = None,
+    mac: str | None = None,
 ) -> dict[str, Any]:
     """Harden a fresh work clone and (optionally) put UEFI into Setup Mode.
 
@@ -316,6 +331,17 @@ def patch_work_config(
         vars_path.write_bytes(template.read_bytes())
         changes["efi_vars.fd"] = f"keyless-template:{template.name}"
         changes["secure_boot"] = "setup-mode"
+
+    # Each clone gets its own NIC MAC: UTM's clone keeps the source's MAC,
+    # which would put two VMs on the vmnet-shared segment with the same address.
+    if mac is not None:
+        networks = data.get("Network") or []
+        if networks:
+            networks[0]["MacAddress"] = mac
+            data["Network"] = networks
+            changes["MacAddress"] = mac
+        else:
+            changes["MacAddress"] = "no-network-adapter"
 
     # Defensive isolation: no shared folders, no clipboard, no USB passthrough.
     sharing = data.setdefault("Sharing", {})
@@ -392,6 +418,25 @@ class Lab:
                 "Run `vmctl prune --yes` or free disk space first."
             )
         return free
+
+    def existing_macs(self, exclude_name: str | None = None) -> set[str]:
+        """MAC addresses configured for all VMs except ``exclude_name``."""
+        macs: set[str] = set()
+        for info in self.utm.list_vms():
+            if info.name == exclude_name:
+                continue
+            bundle = self.utm.bundle_path(info.name)
+            if not bundle:
+                continue
+            try:
+                data = read_work_config(bundle)
+            except Exception:
+                continue
+            for net in data.get("Network") or []:
+                value = net.get("MacAddress")
+                if isinstance(value, str) and value:
+                    macs.add(value)
+        return macs
 
     def vm_state(self, name: str) -> dict[str, Any]:
         info = self.utm.find(name)
@@ -615,14 +660,21 @@ class Lab:
                 raise LabError(f"utmctl clone failed (rc={r.returncode}): {(err or out).strip()}")
             if not self.utm.find(cfg.base_vm):
                 raise LabError(f"clone reported success but '{cfg.base_vm}' is not listed by utmctl")
+            bundle = self.utm.bundle_path(cfg.base_vm)
+            if not bundle:
+                raise LabError("cloned base bundle not found at expected UTM documents path")
+            mac = fresh_mac(self.existing_macs(exclude_name=cfg.base_vm))
+            changes = patch_work_config(bundle, disable_secure_boot=False, mac=mac)
             return {
                 "source": source.name,
                 "source_status": source.status,
                 "source_restarted": resume_source,
                 "base": cfg.base_vm,
+                "mac": mac,
+                "config_changes": changes,
                 "free_before_gib": free_before,
                 "free_after_gib": free_gib(cfg.repo_root),
-                "bundle_bytes": du_bytes(self.utm.bundle_path(cfg.base_vm) or Path("/nonexistent")),
+                "bundle_bytes": du_bytes(bundle),
             }
         finally:
             if resume_source:
@@ -767,6 +819,9 @@ class Lab:
             if not bundle:
                 raise LabError(f"cloned work bundle not found at expected UTM documents path")
             disable_sb = cfg.disable_secure_boot and not keep_secure_boot
+            # The work clone keeps the base's unique NIC MAC (the base has its
+            # own MAC, distinct from the source VM) so on-disk config, UTM's
+            # in-memory cache and QEMU's command line all agree.
             changes = patch_work_config(
                 bundle,
                 disable_secure_boot=disable_sb,

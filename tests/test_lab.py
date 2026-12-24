@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -163,6 +164,7 @@ def make_fake_bundle(tmp_path: Path) -> tuple[Path, Path]:
         "Backend": "QEMU",
         "Information": {"Name": "HWID Lab Work", "UUID": "AAAA"},
         "QEMU": {"TPMDevice": True, "UEFIBoot": True, "Hypervisor": True, "MemorySize": 6144},
+        "Network": [{"Hardware": "virtio-net-pci", "Mode": "Shared", "MacAddress": "52:54:B9:2B:BF:0B"}],
         "Sharing": {"DirectoryShareMode": "VirtioFS", "ClipboardSharing": True, "DirectoryShareReadOnly": False},
         "Input": {"UsbSharing": True, "MaximumUsbShare": 3},
     }
@@ -215,6 +217,26 @@ def test_patch_work_config_requires_keyless_template(tmp_path):
         patch_work_config(bundle, disable_secure_boot=True, keyless_vars_template=tmp_path / "missing.fd")
     # Original variable store must be untouched after a failed patch.
     assert (bundle / "Data/efi_vars.fd").read_bytes() == b"vars-with-ms-keys"
+
+
+def test_patch_work_config_assigns_unique_mac(tmp_path):
+    bundle, template = make_fake_bundle(tmp_path)
+    changes = patch_work_config(bundle, disable_secure_boot=True, keyless_vars_template=template, mac="52:54:00:AB:CD:EF")
+    cfg = read_work_config(bundle)
+    assert cfg["Network"][0]["MacAddress"] == "52:54:00:AB:CD:EF"
+    assert cfg["Network"][0]["Mode"] == "Shared"
+    assert changes["MacAddress"] == "52:54:00:AB:CD:EF"
+
+
+def test_fresh_mac_format_and_exclusions():
+    from hwid_lab.lab import fresh_mac
+
+    first = fresh_mac()
+    assert re.fullmatch(r"52:54:00:[0-9A-F]{2}:[0-9A-F]{2}:[0-9A-F]{2}", first)
+    assert fresh_mac({first.lower()}) != first
+    # Exhausting a prefix pool would loop forever only if exclusion is absolute;
+    # a single excluded value is always escaped here.
+    assert fresh_mac({first}) != first
 
 
 def test_patch_work_config_preserves_binary_plist_format(tmp_path):

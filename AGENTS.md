@@ -37,9 +37,11 @@ OpenCode) that develops and tests the lab **without a human in the loop**.
 5. **No personal data, credentials, real accounts or real HWIDs in the guest.**
    No shared folders, no USB passthrough, no clipboard sharing, NAT-only network.
    The harness enforces these settings on every work clone; do not re-enable them.
-6. **Disk discipline:** host free space was ~52 GiB at setup. There must be at
-   most two clones (`HWID Lab Base`, `HWID Lab Work`) at any time. Never create
-   UTM snapshots or extra VMs. Run `./vmctl prune --keep 20 --yes` regularly, and
+6. **Disk discipline:** host free space was ~52 GiB at setup and is ~41 GiB
+   after provisioning the guest toolchain into the base (VS Build Tools + SDK +
+   WDK, ~10.5 GB real host usage). There must be at most two clones
+   (`HWID Lab Base`, `HWID Lab Work`) at any time. Never create UTM snapshots or
+   extra VMs. Run `./vmctl prune --keep 20 --yes` regularly, and
    `./vmctl doctor` / `./vmctl disk` before/after large work. Keep large build
    outputs inside the guest or delete them; do not commit them to git.
 7. **Never `git push --force` or rewrite history** of `main`. Do not commit
@@ -68,11 +70,19 @@ you wanted to do and why.
 | base (golden) | `HWID Lab Base` | pristine clone of source, normally stopped |
 | work (disposable) | `HWID Lab Work` | rebuilt from base by `vmctl reset` |
 
-Guest (work): Windows 11 Home ARM64, build 26300.x, 4 vCPU, 6 GiB RAM, 32 GB
-disk (~33 GB free), PowerShell 5.1, QEMU Guest Agent. **No VS/WDK/compiler is
-installed yet**; `C:\ProgramData\hwidlab\` is the staging directory used by
-`vmctl`. No SSH/WinRM is needed: `utmctl exec` runs commands **as
-`nt authority\system`** through the QEMU guest agent.
+Guest (work): Windows 11 Home ARM64, build 26300.10251 (26H2), 4 vCPU, 6 GiB
+RAM, 32 GB disk (~23.4 GB free), PowerShell 5.1, QEMU Guest Agent. The golden
+base has the **guest toolchain** installed (so every `vmctl reset` clone
+inherits it): Visual Studio 2022 Build Tools 17.14.38010.16 (MSVC 14.44.35207
+with ARM64/x64/x86 toolchains), Windows 11 SDK 10.0.26100.0, Windows Driver Kit
+10.0.26100.6584 (WDK headers `wdm.h`/`Wdf.h`, VS integration), plus Windows
+Update services frozen (`Start=4`, `NoAutoUpdate=1`). `C:\ProgramData\hwidlab\`
+is the staging directory used by `vmctl`. No SSH/WinRM is needed: `utmctl exec`
+runs commands **as `nt authority\system`** through the QEMU guest agent.
+
+Host free space after the toolchain: ~40.8 GiB (was ~52 GiB at setup). Bundle
+sizes: source 25.3 GiB, base 34.1 GiB, work 34.1 GiB (APFS CoW; real cost is
+the guest writes, not `du`).
 
 ## 4. `vmctl` reference
 
@@ -92,11 +102,40 @@ Run from `$LAB`; `./vmctl --help` / `./vmctl <cmd> --help` for details.
 | `./vmctl run-ps [--vm work] [--timeout S] [--label L] <local.ps1> [-- extra args]` | ensure `C:\ProgramData\hwidlab`, push script, run via `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` |
 | `./vmctl push <local> <guest_path>` / `./vmctl pull <guest_path> <local>` | file transfer (parent dirs created on push) |
 | `./vmctl health [--out file.json]` | push+run `lab/Health.ps1`; prints JSON, writes `runs/<run>/health.json` and `runs/last-health.json` |
+| `./vmctl capture-baseline [--vm work] [--out file.json] [--timeout S]` | push+run `lab/capture-baseline.ps1` (read-only identifier snapshot); prints JSON, writes `runs/<run>/baseline.json` and `runs/last-baseline.json` |
+| `./vmctl diff-baseline BEFORE AFTER [--include-volatile] [--json] [--exit-code]` | compare two baseline JSONs path by path; ignores `utc`, OS `lastBootUTC` and the `arp` neighbor cache unless `--include-volatile` |
 
 Every exec / run-ps / push / pull / reset creates `runs/<UTCstamp>-<label>/`
 with `meta.json`, `stdout.txt`, `stderr.txt` (reset: `meta.json` with all steps).
 `vmctl exec` timeouts kill the whole `utmctl` process group; a hung guest cannot
 hang the loop — recover with `./vmctl reset`.
+
+### Guest toolchain and build helpers
+
+The toolchain lives in the golden base (installed once from
+`lab/provision-toolchain.ps1`; record: `runs/20261224T063859Z-provision-toolchain`,
+report copied to `C:\ProgramData\hwidlab\toolchain-report.json`). Do not re-run
+it unless rebuilding the base. It downloads Microsoft's official VS 2022 Build
+Tools bootstrapper with workload `VCTools` + `VC.Tools.ARM64` +
+`VC.Tools.x86.x64` + `Windows11SDK.26100`, runs it `--quiet --wait --norestart
+--nocache`, then installs WDK 26100 with `/quiet /norestart` and verifies
+(exit codes, `cl.exe` paths, SDK/WDK headers/VSIX, free disk) into
+`toolchain-report.json`.
+
+```sh
+# compile Inventory.cpp with MSVC for ARM64 in the work guest and run tests
+./vmctl push --vm work lab/Inventory.cpp 'C:\ProgramData\hwidlab\Inventory.cpp'
+./vmctl run-ps --vm work --timeout 600 --label build-inventory lab/build-inventory.ps1
+# optional: ./vmctl run-ps ... -- -Counts 20
+```
+
+`lab/build-inventory.ps1` runs `VsDevCmd.bat -arch=arm64 -host_arch=arm64`,
+compiles `/std:c++17 /EHsc /W4 /WX /O2` to `C:\ProgramData\hwidlab\inventory.exe`,
+runs `--self-test`, `--fixture`, then `--counts` 10× and fails unless all pass
+and all 10 lines are identical. Expected on QEMU/OVMF: fixture
+`{"system":1,"board":1,"chassis":1,"memoryDevice":2}`, Windows
+`{"system":1,"board":0,"chassis":1,"memoryDevice":1}` (QEMU/OVMF SMBIOS has no
+Type 2 baseboard record), `endMarker:true`, `trailingBytes:0`.
 
 ### Work profiles (Secure Boot / test signing)
 
@@ -115,8 +154,8 @@ in memory, so editing `TPMDevice` on disk is unreliable while UTM runs.
   variable store (Microsoft keys enrolled) → `Confirm-SecureBootUEFI` → `True`,
   test signing is skipped/blocked. Use only when a test explicitly concerns
   Secure Boot.
-- `vmctl reset` takes ~2.5 min (clone ~20 s, boot+agent ~15–40 s, testsigning
-  reboot ~40–60 s). `--keep-secure-boot` takes ~1 min. Timings vary.
+- `vmctl reset` typically takes ~50–90 s (clone, boot+agent ~15 s, testsigning
+  reboot, verify); timings vary.
 
 ## 5. Standard experiment loop
 
@@ -124,19 +163,31 @@ in memory, so editing `TPMDevice` on disk is unreliable while UTM runs.
 cd ~/dev/hwid-lab
 ./vmctl reset                                   # fresh work VM, test signing on
 ./vmctl health --out runs/baseline-health.json  # guest health JSON
+./vmctl capture-baseline --out runs/before.json # read-only identifier snapshot ("before")
 ./vmctl exec -- cmd.exe /c ver                  # capture "before" evidence
 #  write experiment scripts under experiments/ (gitignored is NOT set for it;
 #  commit useful ones under lab/ or experiments/), then:
 ./vmctl run-ps experiments/my-test.ps1
 #  ... further exec / push / pull ...
-./vmctl exec -- powershell.exe -NoProfile -Command "..."   # capture "after"
+./vmctl capture-baseline --out runs/after.json  # "after" snapshot (add --vm base only for base checks)
+./vmctl diff-baseline runs/before.json runs/after.json   # changed/added/removed identifier paths
 ./vmctl logs --last 10
 ./vmctl reset                                   # roll back everything (or prune then reset)
 ```
 
 Rules for experiments:
-- One hypothesis per test; capture **before and after** values via `vmctl exec`
-  and note the `runs/<...>` directory in the test matrix.
+- One hypothesis per test; capture **before and after** values via
+  `vmctl capture-baseline` (identifier JSON) or `vmctl exec` and note the
+  `runs/<...>` directory in the test matrix. `capture-baseline` is read-only
+  and only reports; it must not be extended to mutate identifiers.
+- `diff-baseline` ignores `utc`, `os.value.lastBootUTC` and the `arp` neighbor
+  cache by default (runtime state). Add `--include-volatile` to see them (use
+  it when deliberately testing ARP entries). `computer.value.systemUuid` is
+  **not** volatile: QEMU exposes the UTM VM UUID as SMBIOS Type 1 System UUID,
+  so it changes on every `vmctl reset`/clone and is stable within one clone.
+  After a reset, a single `computer.value.systemUuid` difference against a
+  baseline from the previous clone is expected; every other identifier path
+  must match again.
 - If the guest BSODs, hangs, or `vmctl exec` returns 124 / "guest agent not
   ready": note the failing run directory, then `./vmctl reset` (it force-kills
   and deletes the work VM). Never try to repair the work VM by hand.
@@ -145,7 +196,16 @@ Rules for experiments:
   on the base; `dumpMode: 3` in health).
 - Long-running or risky commands: pass `--timeout` and run them so a guest hang
   cannot stall the loop. `shutdown`/reboot commands may return nonzero — that
-  is expected; detect readiness with `./vmctl start --vm work` (waits for agent).
+  is expected; detect readiness with `./vmctl start --vm work` (waits for agent)
+  or the next `./vmctl health` / `vmctl boot_time` check.
+- **Clean Windows shutdown (LAB-06 cold boot):** `utmctl stop --request` does
+  not shut this Windows guest down (it sits started; `vmctl --request` waits
+  30 s, then escalates to kill). Instead run
+  `./vmctl exec --vm work --timeout 20 -- shutdown.exe /s /t 0`, poll
+  `utmctl list` until the work VM is `stopped`, then `./vmctl start --vm work
+  --timeout 300`. Avoid repeated `--kill` on a live Windows image: two hard
+  kills in a row trigger Windows Automatic Repair (WinRE, no qemu-ga → guest
+  agent never answers → `vmctl start` times out). Recover with `./vmctl reset`.
 
 ## 6. Evidence and test tracking
 
@@ -159,34 +219,69 @@ Rules for experiments:
   cannot validate) and `docs/test-plan.md` (concrete procedures for each case).
 - Never claim "works on real hardware" or "undetected" from VM results. State
   the environment limits explicitly.
+- Keep evidence JSONs (`runs/baseline-*.json`, `runs/baseline-health.json`) and
+  link each matrix row to the exact `runs/<stamp>-<label>/` directory. Run
+  `./vmctl prune --keep 40 --yes` only after confirming the evidence dirs for
+  every matrix row survive (default prune keeps 20).
 
-## 7. Current state (2026-12-24)
+## 7. Current state (2026-12-24, Phase 1 complete)
 
-- `vmctl` implemented in `src/hwid_lab/` with 17 unit tests (`pytest` passes).
-- Base cloned from source (source briefly stopped/restarted, verified running).
-- `vmctl reset` verified end-to-end on Windows 11 ARM64 build 26300:
-  agent ready, `bcdedit /set testsigning on` verified after reboot,
-  `SecureBoot=False` in default profile, `SecureBoot=True` with
-  `--keep-secure-boot`.
-- `vmctl health` verified; JSON reports build/rev, Secure Boot, VBS status,
-  dump mode, disks/adapters/memoryDevice counts; TPM WMI probe reports
-  `unknown`/`TpmWmiException` in this VM (record it, do not treat as fatal).
-- `push`/`pull` verified; parent dirs auto-created.
-- Not yet done: guest compiler/WDK/VS toolchain, first ARM64 driver load test,
-  any identifier-modifying code, x64 target. Next phases are in
-  `docs/roadmap.md`.
+- `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
+  exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 27 unit tests
+  pass (`./.conda/bin/python -m pytest`).
+- VMs: source `EyeLine Windows 11 QA` (read-only, running, original MAC
+  `52:54:B9:2B:BF:0B`); base `HWID Lab Base` (stopped; cloned from source and
+  provisioned with the toolchain; MAC `52:54:00:0D:D0:DB`); work `HWID Lab
+  Work` (disposable clone rebuilt by `reset`, inherits base MAC and toolchain).
+- Guest toolchain verified in base (after reboot) and in reset work clones:
+  VS 2022 Build Tools 17.14.38010.16 / MSVC 14.44.35207 ARM64+x64, Windows 11
+  SDK 10.0.26100.0, WDK 10.0.26100.6584. Provisioning evidence:
+  `runs/20261224T063859Z-provision-toolchain`; report `/tmp/hwdiag/toolchain-report.json`
+  (guest `C:\ProgramData\hwidlab\toolchain-report.json`).
+- `lab/build-inventory.ps1` builds `lab/Inventory.cpp` in the guest with MSVC
+  ARM64 `/W4 /WX /O2`, runs `--self-test` (PASS), `--fixture`
+  (counts 1/1/1/2) and `--counts` ×10 stable (`system:1, board:0, chassis:1,
+  memoryDevice:1`, end marker, 0 trailing bytes). Evidence:
+  `runs/20261224T064535Z-build-inventory-work` (also base runs
+  `063933Z`/`064338Z-build-inventory-postreboot`). Host Apple clang
+  ASan+UBSan self-test + fixture: `runs/20261224T063646Z-lab02-host-selftest`.
+- Baseline capture/diff verified: `runs/baseline-work.json` (run
+  `064506Z-capture-baseline`), repeat capture `runs/baseline-work-2.json`
+  (run `064527Z`) no differences; LAB-05 3 restarts
+  (`runs/20261224T064608Z-lab05-restart`), LAB-06 3 clean cold boots
+  (`runs/20261224T065709Z-lab06-coldboot`), LAB-15 rollback rehearsal
+  (`runs/20261224T070038Z-lab15-rollback`: dirty MachineGuid/key/file → reset
+  → baseline restored except expected new clone SMBIOS UUID).
+- Health baseline (`runs/baseline-health.json`): Windows 11 Home 26300.10251
+  ARM64, `SecureBoot=False`, VBS 0, `dumpMode=3`, 1 disk, 1 adapter, 1 memory
+  device; TPM probe remains `unknown`/`TpmWmiException` (record, not fatal).
+- Matrix: LAB-00..LAB-06 Pass, LAB-08 Partial (QEMU virtual hardware only; no
+  SMBIOS Type 2, no monitors), LAB-15 Pass; LAB-07/LAB-09..12 Blocked (Phase 3/
+  Phase 4), LAB-13/14 Blocked (x64 target).
+- Not yet done: Phase 2 user-mode/registry/volume spoof layer, Phase 3 UEFI
+  app, Phase 4 ARM64 kernel driver, x64 target. See `docs/roadmap.md`.
 - GitHub remote `origin` → `https://github.com/tiagoc211/hwid-lab` (private),
-  initial commit pushed to `main`; `gh` is authenticated on this Mac.
+  `main`; `gh` is authenticated as `tiagoc211`.
 
 ## 8. Gotchas
 
+- `utmctl` is not on PATH; use `/Applications/UTM.app/Contents/MacOS/utmctl`
+  (or `cfg.utmctl`). UTM caches VM configs in memory: after editing a loaded
+  VM's on-disk `config.plist` (e.g. `MacAddress`, `TPMDevice`), quit UTM with
+  all VMs stopped and relaunch it, otherwise clones/runs still see the old
+  values. Work clones created by `utmctl clone` inherit the base's in-memory
+  MAC; `clone-base --force` generates a fresh MAC that needs a UTM restart. Never
+  do this while the source VM is running; the source was restarted cleanly once
+  after the MAC fix.
 - `utmctl clone`/`delete` refuse a running VM; only `clone-base
   --stop-source-briefly` may stop the source (and always restarts it in
-  `finally`). `vmctl reset` requires the base to be stopped.
+  `finally`). `vmctl reset` requires the base to be stopped and deletes/reclones
+  work from base (~50–90 s: clone, boot+agent ~15 s, testsigning reboot, verify).
 - Do not edit `config.plist` of running/cloned VMs expecting UTM to notice
   (in-memory cache); the keyless `efi_vars.fd` swap is used precisely because
   QEMU reads it directly. UTM may recreate `efi_vars.fd` on next boot if the
   file is missing — the harness always overwrites it with content instead.
+  The swap is written before the clone's first boot, so no UTM cache issue.
 - `utmctl exec` needs one `--cmd` before all guest argv; `vmctl exec -- ...`
   handles this. Batch files need `cmd.exe /c ...`; PowerShell scripts with
   `$`/quotes are safer via `vmctl run-ps` or a pushed `.ps1` than inline.
@@ -194,6 +289,19 @@ Rules for experiments:
   emit CRLF and may use the OEM code page (not UTF-8) for non-ASCII output.
 - `vmctl exec` exit code is the guest process exit code; `utmctl` errors (e.g.
   agent unreachable) usually come back as exit 1 with the message on stderr.
-- Base bundle `du` shows ~26 GiB and work another ~26 GiB, but APFS CoW means
-  real host free space barely moves until the clone writes. Watch `df` via
-  `vmctl disk`, not `du`.
+- `vmctl stop --request` does not shut down this Windows guest; it escalates to
+  kill after 30 s. Prefer in-guest `shutdown.exe /s /t 0` for clean cold boots
+  and avoid repeated `--kill` (WinRE / Automatic Repair). If qemu-ga stops
+  answering after a crash, `./vmctl reset` is the only recovery.
+- VS installer `--log`/`/log` is unsupported (forwarded to `setup.exe` → exit
+  87). Do not pass it. VS/SDK logs default to `C:\Windows\SystemTemp\dd_*.log`
+  (SYSTEM's temp via GetTempPath2, not `C:\Windows\Temp`); WDK logs live in
+  `C:\Windows\Temp\wdk\*.log`.
+- QEMU/OVMF SMBIOS on this VM: Type 1 only (system), chassis, 1 memory device,
+  no Type 2 baseboard (`Win32_BaseBoard` fields null, counts `board:0`), no
+  WMI monitors (empty list), no USB controllers listed. SMBIOS Type 1 UUID is
+  the UTM VM UUID (`Information.UUID` in `config.plist`), so it changes every
+  `vmctl reset`.
+- Base/work bundles are ~34.1 GiB each and `du` counts them fully, but APFS CoW
+  means real host free space barely moves until the clone writes. Watch `df`
+  via `vmctl disk`, not `du`.
