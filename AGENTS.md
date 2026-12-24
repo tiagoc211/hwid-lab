@@ -137,6 +137,30 @@ and all 10 lines are identical. Expected on QEMU/OVMF: fixture
 `{"system":1,"board":0,"chassis":1,"memoryDevice":1}` (QEMU/OVMF SMBIOS has no
 Type 2 baseboard record), `endMarker:true`, `trailingBytes:0`.
 
+Phase 2 user-mode tool (`lab/HwidCtl.cpp`):
+
+```sh
+./vmctl push --vm work lab/HwidCtl.cpp 'C:\ProgramData\hwidlab\HwidCtl.cpp'
+./vmctl run-ps --vm work --timeout 600 --label build-hwidctl lab/build-hwidctl.ps1
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' apply --seed demo-1
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' status --json
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' restore
+# failure injection: set HWIDCTL_FAIL_AFTER=4 before apply, via cmd.exe /c
+./vmctl exec --vm work --timeout 120 -- cmd.exe /c "set HWIDCTL_FAIL_AFTER=4&& C:\ProgramData\hwidlab\hwidctl.exe apply --seed fail4"
+# full repeatable series (~8-10 min): writes runs/<stamp>-phase2-series/{summary.txt,meta.json}
+./.conda/bin/python experiments/phase2_series.py
+```
+
+`build-hwidctl.ps1` compiles `HwidCtl.cpp` with MSVC ARM64 `/std:c++17 /EHsc
+/W4 /WX /O2`, runs `selftest` (`PASS: 46 checks ...`) and read-only `status`.
+`hwidctl` exit codes: 0 ok, 1 failure, 2 usage, 3 journal conflict. Targets:
+MachineGuid, `IDConfigDB\Hardware Profiles\*\HwProfileGuid`, SQMClient
+MachineId, C: NTFS VBR serial (offset `0x48`, 8 bytes LE, full 512-byte write
++ flush on `\\.\C:`), and a static `Permanent` gateway ARP neighbor on the
+active ifIndex. All changes are journaled to
+`C:\ProgramData\hwidlab\hwidctl-journal.tsv`. A fresh reset clone has no
+`hwidctl.exe` or journal; push/build again after every reset.
+
 ### Work profiles (Secure Boot / test signing)
 
 UTM's QEMU backend has **no separate Secure Boot setting**: it boots its
@@ -188,6 +212,15 @@ Rules for experiments:
   After a reset, a single `computer.value.systemUuid` difference against a
   baseline from the previous clone is expected; every other identifier path
   must match again.
+- Use `HwidCtl.exe apply` / `restore` (not ad-hoc registry/disk scripts) for
+  identifier changes; it journals originals before mutating and rolls back on
+  failure. After `apply`, registry + raw VBR serial (`volumeBootSectors`) change
+  immediately; the Win32 mounted volume serial (`volumes.value[0].serialNumber`)
+  changes only after reboot. After `restore`, the raw VBR is restored
+  immediately while the mounted serial remains cached until reboot; after a
+  reboot all default baseline paths match again. `HWIDCTL_FAIL_AFTER=N` is a
+  test-only injection hook for rollback tests. If a journal is left behind,
+  `restore` reverses it, or `vmctl reset` discards the clone.
 - If the guest BSODs, hangs, or `vmctl exec` returns 124 / "guest agent not
   ready": note the failing run directory, then `./vmctl reset` (it force-kills
   and deletes the work VM). Never try to repair the work VM by hand.
@@ -209,7 +242,8 @@ Rules for experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (16 cases `LAB-00..LAB-15`).
+- `lab/TestMatrix.csv` is the tracking sheet (21 cases `LAB-00..LAB-20`;
+  `LAB-16..LAB-20` cover the Phase 2 user-mode layer).
   Keep the header exactly. Fill `Result` with `Pass`, `Partial`, `Fail`,
   `Blocked` or `Not run`, plus `Run UTC`, target label, OS build/revision,
   architecture, firmware/devices, security state, tool build, actual result and
@@ -224,10 +258,10 @@ Rules for experiments:
   `./vmctl prune --keep 40 --yes` only after confirming the evidence dirs for
   every matrix row survive (default prune keeps 20).
 
-## 7. Current state (2026-12-24, Phase 1 complete)
+## 7. Current state (2026-12-24, Phase 2 complete)
 
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
-  exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 27 unit tests
+  exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 29 unit tests
   pass (`./.conda/bin/python -m pytest`).
 - VMs: source `EyeLine Windows 11 QA` (read-only, running, original MAC
   `52:54:B9:2B:BF:0B`); base `HWID Lab Base` (stopped; cloned from source and
@@ -245,21 +279,34 @@ Rules for experiments:
   `runs/20261224T064535Z-build-inventory-work` (also base runs
   `063933Z`/`064338Z-build-inventory-postreboot`). Host Apple clang
   ASan+UBSan self-test + fixture: `runs/20261224T063646Z-lab02-host-selftest`.
-- Baseline capture/diff verified: `runs/baseline-work.json` (run
-  `064506Z-capture-baseline`), repeat capture `runs/baseline-work-2.json`
-  (run `064527Z`) no differences; LAB-05 3 restarts
-  (`runs/20261224T064608Z-lab05-restart`), LAB-06 3 clean cold boots
-  (`runs/20261224T065709Z-lab06-coldboot`), LAB-15 rollback rehearsal
-  (`runs/20261224T070038Z-lab15-rollback`: dirty MachineGuid/key/file → reset
-  → baseline restored except expected new clone SMBIOS UUID).
+- **Phase 2 complete** — `lab/HwidCtl.cpp` (own C++17 user-mode tool, MSVC
+  ARM64 `/W4 /WX /O2`): reusable journaled apply/restore of MachineGuid,
+  Hardware Profile GUID(s), SQMClient MachineId, C: NTFS VBR serial (offset
+  `0x48`, 8 bytes LE via `\\.\C:`; BitLocker XTS-AES128 unlocked, decrypted
+  NTFS view) and per-boot static gateway ARP entry; `status [--json]`,
+  `selftest` (46 checks), seeded SHA-256-derived values. `lab/build-hwidctl.ps1`
+  builds/runs selftest (`PASS: 46 checks`), `experiments/phase2_series.py`
+  runs the repeatable series from reset. Green series:
+  `runs/20261224T172501Z-phase2-series` (`summary.txt`, `meta.json`): before →
+  apply (4 default paths: MachineGuid/HwProfileGuid/telemetryMachineId/VBR
+  serial64; +ARP in volatile mode) → conflict exit 3 → reboot (5 paths: adds
+  mounted `volumes.value[0].serialNumber`; ARP spoof cleared, real gateway MAC
+  back) → restore (pre-reboot only mounted serial; after reboot zero default
+  diffs, gateway ping True) → `HWIDCTL_FAIL_AFTER=4` rollback clean/zero
+  diffs → cycle 2 apply/reboot → `vmctl reset` without restore → only new
+  clone `computer.value.systemUuid` differs; journal/exe absent. Manual
+  evidence: `runs/baseline-p2-*.json`, per-step runs, and N=3 injection
+  `baseline-p2-fail3.json`.
+- Baseline capture now includes `registry.telemetryMachineId` and
+  `volumeBootSectors` (`deviceId`, `oemId`, `serial64` 16-hex LE).
 - Health baseline (`runs/baseline-health.json`): Windows 11 Home 26300.10251
   ARM64, `SecureBoot=False`, VBS 0, `dumpMode=3`, 1 disk, 1 adapter, 1 memory
   device; TPM probe remains `unknown`/`TpmWmiException` (record, not fatal).
 - Matrix: LAB-00..LAB-06 Pass, LAB-08 Partial (QEMU virtual hardware only; no
-  SMBIOS Type 2, no monitors), LAB-15 Pass; LAB-07/LAB-09..12 Blocked (Phase 3/
-  Phase 4), LAB-13/14 Blocked (x64 target).
-- Not yet done: Phase 2 user-mode/registry/volume spoof layer, Phase 3 UEFI
-  app, Phase 4 ARM64 kernel driver, x64 target. See `docs/roadmap.md`.
+  SMBIOS Type 2, no monitors), LAB-15 Pass, LAB-16..LAB-20 Pass (Phase 2);
+  LAB-07/LAB-09..12 Blocked (Phase 3/Phase 4), LAB-13/14 Blocked (x64 target).
+- Not yet done: Phase 3 UEFI app/SMBIOS layer, Phase 4 ARM64 kernel driver,
+  x64 target. See `docs/roadmap.md`.
 - GitHub remote `origin` → `https://github.com/tiagoc211/hwid-lab` (private),
   `main`; `gh` is authenticated as `tiagoc211`.
 
@@ -305,3 +352,20 @@ Rules for experiments:
 - Base/work bundles are ~34.1 GiB each and `du` counts them fully, but APFS CoW
   means real host free space barely moves until the clone writes. Watch `df`
   via `vmctl disk`, not `du`.
+- Phase 2 / `HwidCtl.cpp` specifics: C: is BitLocker XTS-AES128 (used-space
+  only, Protection Off, unlocked, no protectors). Patch the NTFS VBR serial via
+  `\\.\C:` (decrypted NTFS view; full 512-byte write + flush); never
+  `\\.\PhysicalDrive0` (FVE ciphertext). After `apply`, raw VBR
+  (`volumeBootSectors...serial64`) changes immediately but Win32 mounted
+  serial (`volumes.value[0].serialNumber`) only after reboot. After `restore`,
+  the raw VBR reverts immediately while the mounted serial stays applied until
+  reboot. The static `Permanent` gateway ARP entry takes the guest network down
+  until `restore`/reboot (qemu-ga is virtio-serial, so `vmctl` still works);
+  reboot clears it and the gateway's real MAC returns. `hwidctl` journal lives
+  at `C:\ProgramData\hwidlab\hwidctl-journal.tsv`; second `apply` while present
+  exits 3. `HWIDCTL_FAIL_AFTER` must be set in the guest environment (e.g.
+  `cmd.exe /c "set HWIDCTL_FAIL_AFTER=4&& C:\ProgramData\hwidlab\hwidctl.exe
+  apply ..."`); `apply` failure/rollback lines go to stderr, restore lines to
+  stdout. A fresh reset clone has neither `hwidctl.exe` nor the journal — push
+  and build again. Manual experiments left `runs/baseline-p2-*.json`; the
+  repeatable full series is `experiments/phase2_series.py` (~8-10 min).

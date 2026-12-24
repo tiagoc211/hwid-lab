@@ -90,6 +90,7 @@ $report.registry = Probe {
     $mg = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Cryptography').MachineGuid
     $hw1 = 'HKLM:\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\0001'
     $hwp = Get-ItemProperty $hw1 -ErrorAction SilentlyContinue
+    $sqm = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\SQMClient' -ErrorAction SilentlyContinue
     [ordered]@{
         machineGuid          = $mg
         productId            = (Prop $cvp 'ProductId')
@@ -97,6 +98,7 @@ $report.registry = Probe {
         installationType     = (Prop $cvp 'InstallationType')
         hardwareProfileGuid  = (Prop $hwp 'HwProfileGuid')
         hardwareProfileName  = (Prop $hwp 'FriendlyName')
+        telemetryMachineId   = (Prop $sqm 'MachineId')
     }
 }
 
@@ -123,6 +125,32 @@ $report.volumesDetail = Probe {
             size            = [int64]$_.Size
         }
     })
+}
+
+$report.volumeBootSectors = Probe {
+    # Read-only look at the first sector of each fixed NTFS-style volume via the
+    # mounted volume device. The 8 bytes at 0x48 are the NTFS volume serial
+    # (little-endian); Win32_LogicalDisk exposes the low 32 bits only.
+    $out = @()
+    foreach ($d in @(Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -eq 3 -and $_.DeviceID -match '^[A-Z]:$' } | Sort-Object DeviceID)) {
+        $entry = [ordered]@{ deviceId = $d.DeviceID }
+        try {
+            $fs = [System.IO.FileStream]::new('\\.\' + $d.DeviceID, 'Open', 'Read', 'ReadWrite')
+            try {
+                $buf = New-Object byte[] 512
+                $n = $fs.Read($buf, 0, 512)
+                if ($n -ne 512) { throw "short read ($n bytes)" }
+                $entry.oemId = [System.Text.Encoding]::ASCII.GetString($buf, 3, 8).Trim()
+                $entry.serial64 = ('{0:X16}' -f [BitConverter]::ToUInt64($buf, 0x48))
+            } finally {
+                $fs.Close()
+            }
+        } catch {
+            $entry.error = $_.Exception.Message
+        }
+        $out += $entry
+    }
+    ,$out
 }
 
 $report.disks = Probe {

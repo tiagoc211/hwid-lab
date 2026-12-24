@@ -118,6 +118,59 @@ def test_probe_status_transition_is_reported():
     assert paths["tpm.value.present"] == "added"
 
 
+def test_phase2_identifier_paths_are_reported():
+    before = {
+        "schema": 1,
+        "utc": "2026-12-24T17:00:00Z",
+        "registry": {
+            "status": "observed",
+            "value": {
+                "machineGuid": "f8728b65-4832-4808-87b6-ede8a42a633a",
+                "hardwareProfileGuid": "{5f84983a-e939-11f1-b9ca-806e6f6e6963}",
+                "telemetryMachineId": "{5989D760-78CF-4E30-8A49-64C9452BA1F0}",
+            },
+        },
+        "volumes": {"status": "observed", "value": [{"deviceId": "C:", "serialNumber": "DAE64106"}]},
+        "volumeBootSectors": {
+            "status": "observed",
+            "value": [{"deviceId": "C:", "oemId": "NTFS", "serial64": "ECDAE67ADAE64106"}],
+        },
+    }
+    after = json.loads(json.dumps(before))
+    after["registry"]["value"]["machineGuid"] = "6bd822b7-ccd8-48f1-b82d-d71dbb467134"
+    after["registry"]["value"]["hardwareProfileGuid"] = "{e6186d33-f80e-41e6-8ec0-8756ccd2343b}"
+    after["registry"]["value"]["telemetryMachineId"] = "{0308C86C-FC71-472A-A1CA-BA8801E7FD2B}"
+    after["volumeBootSectors"]["value"][0]["serial64"] = "32F7D8C3526FE572"
+    applied = sorted(c["path"] for c in diff_baselines(before, after))
+    assert applied == [
+        "registry.value.hardwareProfileGuid",
+        "registry.value.machineGuid",
+        "registry.value.telemetryMachineId",
+        "volumeBootSectors.value[0].serial64",
+    ]
+    # The mounted volume serial (Win32) only refreshes after a reboot.
+    after["volumes"]["value"][0]["serialNumber"] = "526FE572"
+    rebooted = sorted(c["path"] for c in diff_baselines(before, after))
+    assert rebooted == applied + ["volumes.value[0].serialNumber"]
+
+
+def test_baseline_without_phase2_probes_reports_added_paths():
+    old = {
+        "schema": 1,
+        "registry": {"status": "observed", "value": {"machineGuid": "g", "hardwareProfileGuid": "{p}"}},
+    }
+    new = json.loads(json.dumps(old))
+    new["registry"]["value"]["telemetryMachineId"] = "{t}"
+    new["volumeBootSectors"] = {"status": "observed", "value": [{"deviceId": "C:", "serial64": "00"}]}
+    changes = {c["path"]: c["kind"] for c in diff_baselines(old, new)}
+    assert changes == {
+        "registry.value.telemetryMachineId": "added",
+        "volumeBootSectors.status": "added",
+        "volumeBootSectors.value[0].deviceId": "added",
+        "volumeBootSectors.value[0].serial64": "added",
+    }
+
+
 def test_load_baseline_accepts_bom_and_rejects_bad_files(tmp_path: Path):
     p = tmp_path / "b.json"
     p.write_text("\ufeff" + json.dumps(SAMPLE_BEFORE), encoding="utf-8")

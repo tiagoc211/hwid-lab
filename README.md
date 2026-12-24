@@ -13,6 +13,9 @@ starts from a pristine clone and ends by throwing the clone away.
 - **Portable SMBIOS inventory reader:** [`lab/Inventory.cpp`](lab/Inventory.cpp)
 - **Read-only identifier baseline capture:** [`lab/capture-baseline.ps1`](lab/capture-baseline.ps1)
 - **Guest MSVC build + test driver:** [`lab/build-inventory.ps1`](lab/build-inventory.ps1)
+- **Phase 2 user-mode identifier tool:** [`lab/HwidCtl.cpp`](lab/HwidCtl.cpp)
+- **HwidCtl build + selftest driver:** [`lab/build-hwidctl.ps1`](lab/build-hwidctl.ps1)
+- **Phase 2 repeatable VM series:** [`experiments/phase2_series.py`](experiments/phase2_series.py)
 - **Toolchain provisioning (run once into base):** [`lab/provision-toolchain.ps1`](lab/provision-toolchain.ps1)
 
 ## What is set up
@@ -54,7 +57,7 @@ cd ~/dev/hwid-lab
 ```
 
 Run `./vmctl --help` or `./vmctl <command> --help` for all commands. Tests:
-`./.conda/bin/python -m pytest` (27 tests).
+`./.conda/bin/python -m pytest` (29 tests).
 
 ## Guest toolchain and baseline capture
 
@@ -80,13 +83,64 @@ SMBIOS Type 2 baseboard record).
 
 `./vmctl capture-baseline` runs the read-only `lab/capture-baseline.ps1` and
 stores a JSON snapshot of identifiers (SMBIOS/computer, registry/ProductId/
-MachineGuid/HW profile, volumes and disk serials/GUIDs, NIC MAC/IP, ARP cache,
-GPU, CPU, memory, TPM, monitors, USB) in `runs/<run>/baseline.json` and
+MachineGuid/HW profile GUID/SQM telemetry MachineId, volumes and disk
+serials/GUIDs, NTFS VBR boot-sector serial, NIC MAC/IP, ARP cache, GPU, CPU,
+memory, TPM, monitors, USB) in `runs/<run>/baseline.json` and
 `runs/last-baseline.json`. `./vmctl diff-baseline BEFORE AFTER [--include-volatile]`
 lists changed/added/removed dotted paths. `utc`, `os.value.lastBootUTC` and the
 `arp` neighbor cache are ignored unless `--include-volatile`. The SMBIOS Type 1
 System UUID equals the UTM VM UUID, so it is stable within a clone but changes
 on every `vmctl reset` (expected).
+
+## Phase 2 — user-mode identifier layer
+
+`lab/HwidCtl.cpp` is our own C++17 user-mode tool (MSVC ARM64 `/W4 /WX /O2`)
+that journals, applies and restores identifiers reachable without a kernel
+driver:
+
+- `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
+- every existing `HwProfileGuid` under
+  `HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\*`
+- `HKLM\SOFTWARE\Microsoft\SQMClient\MachineId` (telemetry ID)
+- the C: NTFS volume boot-sector serial (8 bytes at offset `0x48`, full
+  512-byte write + flush through `\\.\C:`; C: is BitLocker XTS-AES128 unlocked
+  in this image, and that path yields the decrypted NTFS view)
+- a static `Permanent` ARP neighbor for the default gateway on the active
+  interface (per-boot; reboot clears it)
+
+```sh
+./vmctl reset
+./vmctl push --vm work lab/HwidCtl.cpp 'C:\ProgramData\hwidlab\HwidCtl.cpp'
+./vmctl run-ps --vm work --timeout 600 --label build-hwidctl lab/build-hwidctl.ps1
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' apply --seed demo-1
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' status --json
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' restore
+```
+
+Values derive deterministically from `--seed TEXT` via SHA-256 with domain
+separation (`hwidlab/hwidctl/v1/`); without `--seed` a random 16-byte hex seed
+is generated. Originals are written atomically and flushed to
+`C:\ProgramData\hwidlab\hwidctl-journal.tsv` before any mutation: `restore`
+undoes records in reverse order and removes the journal only on full success;
+a second `apply` while a journal exists fails with exit code 3; a failed
+`apply` rolls back in-process (`HWIDCTL_FAIL_AFTER=N` is a test-only fault
+injection hook). `apply` changes registry values and the raw VBR serial
+immediately, while the mounted Win32 volume serial refreshes only after a
+reboot. After `restore` + reboot, default baseline diffs are zero again. The
+static ARP entry interrupts guest network until `restore` or reboot by design
+(`vmctl` stays reachable through qemu-ga's virtio-serial channel).
+
+Run the whole repeatable series (reset → health → baseline → build/selftest →
+apply → conflict check → reboot → verify 5-path diff → restore → reboot →
+zero diffs + gateway ping → fault-injected rollback → second apply/reboot →
+reset without restore → only new clone System UUID differs) with:
+
+```sh
+./.conda/bin/python experiments/phase2_series.py     # ~8-10 min, writes runs/<stamp>-phase2-series/
+```
+
+See `docs/test-plan.md` for the detailed procedure and `lab/TestMatrix.csv`
+rows `LAB-16..LAB-20` for recorded evidence.
 
 ## How Secure Boot / test signing works here
 
@@ -143,8 +197,13 @@ No global packages, launch agents, or system settings are installed.
   image QEMU/OVMF reports no SMBIOS Type 2 baseboard and no monitors, memory
   modules are virtual, and the SMBIOS System UUID is the UTM VM UUID (changes
   every `vmctl reset`).
-- Phase 1 is complete (guest MSVC/SDK/WDK toolchain, read-only baseline
-  capture/diff, `Inventory.cpp` built and tested in-guest; see
-  `lab/TestMatrix.csv` and `docs/roadmap.md`). Next: Phase 2 user-mode /
-  registry / volume identifier layer. The guest now has a compiler and WDK, but
-  no identifier-modifying code or ARM64 driver has been written yet.
+- Phase 1 (guest MSVC/SDK/WDK toolchain, read-only baseline capture/diff,
+  `Inventory.cpp` built and tested in-guest) and Phase 2 (own user-mode
+  journaled registry/volume/ARP identifier layer with rollback and VM series)
+  are complete; see `lab/TestMatrix.csv` and `docs/roadmap.md`. Next: Phase 3
+  UEFI/SMBIOS app, then Phase 4 ARM64 test-signed kernel driver. x64 kernel
+  testing still needs an x64 target.
+- The Phase 2 layer is user-mode and VM-tested only: it does not modify
+  SMBIOS/firmware tables, kernel structures or hardware; BitLocker/volume and
+  ARP behaviors are specific to this VM image; anti-cheat detection and real
+  hardware are out of scope for a VM.

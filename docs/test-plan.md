@@ -44,6 +44,10 @@ testsigning, VBS 0), `Tool build` (commit + script name), `Actual`, and
   between Reachable/Stale, gateways appear/drop out). Use `--include-volatile`
   when deliberately testing ARP entries.
 
+Phase 2 identifier probes (`registry.telemetryMachineId` and
+`volumeBootSectors.value[*].serial64`) are part of the default diff, as are the
+other registry/volume paths.
+
 `computer.value.systemUuid` is **not** ignored: QEMU exposes the UTM VM UUID
 (`Information.UUID` in `config.plist`) as the SMBIOS Type 1 System UUID. It is
 stable within one clone but a fresh `vmctl reset`/clone gets a new UUID, so
@@ -293,6 +297,98 @@ baseline again; only the reset-assigned SMBIOS Type 1 UUID differs
 (`summary.txt`, copied baseline JSONs), reset run
 `runs/20261224T070057Z-reset-work`, capture runs `070047Z`, `070056Z`,
 `070203Z`.
+
+## Phase 2 — user-mode identifier layer (`HwidCtl`)
+
+`lab/HwidCtl.cpp` is our own C++17 user-mode tool (MSVC ARM64 `/W4 /WX /O2`,
+links `ws2_32 iphlpapi bcrypt advapi32`) that journals, applies and restores
+the identifiers reachable without kernel or firmware. Commands: `apply
+[--seed TEXT] [--skip-registry] [--skip-volume] [--skip-arp]`, `restore`,
+`status [--json]`, `selftest`, `version`, `help`. Exit codes: 0 ok, 1 failure,
+2 usage, 3 journal conflict.
+
+| Target | Where | When visible |
+|---|---|---|
+| MachineGuid | `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` | immediately |
+| Hardware Profile GUID(s) | every existing `HwProfileGuid` under `HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\*` (currently `0001`; `0000` has none) | immediately |
+| Telemetry MachineId | `HKLM\SOFTWARE\Microsoft\SQMClient\MachineId` | immediately |
+| C: NTFS VBR serial | 8 bytes at offset `0x48` of `\\.\C:` (64-bit LE, full 512-byte write + flush) | raw VBR immediately; mounted `volumes.value[0].serialNumber` only after reboot |
+| Gateway ARP neighbor | static `Permanent` entry mapping the default gateway to a spoofed locally administered MAC on the active interface | immediately, per-boot; reboot or `restore` clears it |
+
+Values derive deterministically from `--seed TEXT` (SHA-256 with domain
+separation `hwidlab/hwidctl/v1/`): lowercase UUIDv4 MachineGuid, `{lowercase}`
+HwProfileGuid, `{UPPERCASE}` MachineId, 8-byte volume serial, `02:`-prefixed
+unicast MAC. Without `--seed` a random 16-byte hex seed is generated and
+printed.
+
+The journal `C:\ProgramData\hwidlab\hwidctl-journal.tsv` is written atomically
+and flushed before mutations (`# hwidctl journal v1`, `# seed <hex>`, typed
+`reg`/`volume`/`arp` records with hex-encoded original data). `apply` refuses to
+run while a journal exists (exit 3: run `restore` or `vmctl reset`). `restore`
+undoes records in reverse order and removes the journal only on full success;
+a failed `apply` rolls back in-process. `HWIDCTL_FAIL_AFTER=N` is a test hook
+that fails after N applied steps (use N=3 or 4 to test rollback).
+
+C: is BitLocker-encrypted on this image (XTS-AES 128, used-space only,
+Protection Off, unlocked, no protectors). `\\.\C:` gives the decrypted NTFS
+view (patched VBR serial survives reboot; `chkdsk` clean); `\\.\PhysicalDrive0`
+shows FVE ciphertext and must never be used for the patch.
+
+### Manual sequence
+
+```sh
+./vmctl reset
+./vmctl health
+./vmctl capture-baseline --out runs/before.json
+./vmctl push --vm work lab/HwidCtl.cpp 'C:\ProgramData\hwidlab\HwidCtl.cpp'
+./vmctl run-ps --vm work --timeout 600 --label build-hwidctl lab/build-hwidctl.ps1
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' apply --seed demo-1
+./vmctl capture-baseline --out runs/applied.json
+./vmctl diff-baseline runs/before.json runs/applied.json          # 3 registry + volumeBootSectors.value[0].serial64
+./vmctl diff-baseline runs/before.json runs/applied.json --include-volatile   # + arp entry with spoofed MAC
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' status --json
+# second apply while journal exists -> rc=3 "journal already exists"
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' apply --seed conflict
+# reboot: in-guest shutdown /r /t 0 /f (expected nonzero) then ./vmctl start --vm work --timeout 300
+./vmctl capture-baseline --out runs/rebooted.json
+./vmctl diff-baseline runs/before.json runs/rebooted.json         # + volumes.value[0].serialNumber = 5 paths
+./vmctl exec --vm work --timeout 120 -- 'C:\ProgramData\hwidlab\hwidctl.exe' restore
+./vmctl capture-baseline --out runs/restored.json
+./vmctl diff-baseline runs/before.json runs/restored.json         # only volumes.value[0].serialNumber (cached until reboot)
+# reboot again
+./vmctl capture-baseline --out runs/restored-rebooted.json
+./vmctl diff-baseline runs/before.json runs/restored-rebooted.json   # no differences
+./vmctl exec --vm work -- powershell.exe -NoProfile -Command "(Test-Connection 192.168.64.1 -Count 1 -Quiet)"
+# failure injection (must fail rc=1, roll back from journal, leave baseline identical):
+./vmctl exec --vm work --timeout 120 -- cmd.exe /c "set HWIDCTL_FAIL_AFTER=4&& C:\ProgramData\hwidlab\hwidctl.exe apply --seed fail4"
+```
+
+Expected outputs: apply prints one line per changed value, `journal: ... (5
+record(s))`, `seed: <text>`, `apply ok`; failure injection prints `registry`/
+`volume`/`arp` apply lines, then on stderr `apply failed: injected failure
+after step 4 (HWIDCTL_FAIL_AFTER)`, `rolling back from journal ...`,
+`rollback complete; journal removed`, `error: apply failed`, exit 1. After
+`apply` the static ARP entry maps the gateway to the spoofed MAC and guest
+network is down until `restore`/reboot; reboot clears the static entry, so the
+gateway's real MAC returns and the network works. `restore` re-resolves the
+gateway MAC (`SendARP`) immediately and prints `restore ok: 5 record(s) undone;
+journal removed`.
+
+### Repeatable full series (recommended evidence run)
+
+```sh
+./.conda/bin/python experiments/phase2_series.py      # ~8–10 min, writes runs/<stamp>-phase2-series/
+```
+
+It resets the work VM, runs health + before capture, pushes/builds/runs the
+selftest, applies cycle 1, checks the conflict exit code, reboots, verifies the
+5-path diff, restores, verifies the pre-reboot/rebooted diffs and gateway ping,
+runs failure injection (`HWIDCTL_FAIL_AFTER=4`) and asserts zero diffs + clean
+journal/status, applies cycle 2, reboots, then `vmctl reset` without restore and
+asserts only `computer.value.systemUuid` differs and the journal/exe are gone.
+`summary.txt` and `meta.json` record every step, child run dir and verdict.
+Note: a fresh `vmctl reset` clone has no `hwidctl.exe` or journal; push and
+build `HwidCtl.cpp` again after each reset.
 
 ## Quick smoke suite (≈2 min)
 

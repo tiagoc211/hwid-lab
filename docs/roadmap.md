@@ -89,22 +89,71 @@ complete before/after identifier snapshot.
   resets (repeat capture identical; after reset identical except new clone
   UUID); matrix rows updated with evidence.
 
-### Phase 2 — User-mode / registry / volume identifiers
+### Phase 2 — User-mode / registry / volume identifiers (DONE, 2026-12-24)
 
-- Implement reversible, self-documenting changes for the identifiers reachable
-  without kernel or firmware:
-  - `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
-  - `HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\...`
-  - volume serials (`volid`/`FSCTL_SET_VOLUME_BITMAP`? note: changing volume
-    serials requires raw volume access / kernel or offline edit; assess per ID)
-  - ARP cache cleanup / static entries for the virtual NIC
-  - Windows error reporting / telemetry IDs as needed
-- Every change must be reversible and tested via before/after capture; no
-  destructive "cleaner" scripts.
-- Tests: apply → capture → reboot → capture → reset; verify reset removes all
-  traces. Update matrix rows.
-- **Exit:** user-mode layer works repeatably in the VM and survives reboot where
-  intended; evidence logged.
+Goal: reversible, self-documenting identifier changes for everything reachable
+without kernel or firmware, verified through the read-only baseline capture.
+
+- **`lab/HwidCtl.cpp`** (C++17, MSVC ARM64 `/W4 /WX /O2`, links `ws2_32`,
+  `iphlpapi`, `bcrypt`, `advapi32`): `apply [--seed TEXT] [--skip-registry]
+  [--skip-volume] [--skip-arp]`, `restore`, `status [--json]`, `selftest`,
+  `version`, `help`. Exit codes: 0 ok, 1 failure, 2 usage, 3 journal conflict.
+  - `MachineGuid` (`HKLM\SOFTWARE\Microsoft\Cryptography`), every existing
+    `HwProfileGuid` under `HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\
+    Hardware Profiles\*` (currently `0001`; `0000` has no value), and
+    `HKLM\SOFTWARE\Microsoft\SQMClient\MachineId` (telemetry ID).
+  - NTFS C: VBR serial: 8 bytes at offset `0x48` (64-bit little-endian),
+    patched with a full 512-byte read-modify-write + flush on `\\.\C:`.
+  - ARP: flush the IPv4 neighbor cache and add a static `Permanent` neighbor
+    entry mapping the default gateway IP to a locally administered spoofed MAC
+    on the active interface (per-boot; reboot clears it).
+- **Identifier derivation:** optionally seeded (`--seed TEXT`); without a seed
+  a random 16-byte seed is generated and printed. Values are deterministic
+  SHA-256 outputs with domain separation (`hwidlab/hwidctl/v1/`): lowercase
+  UUIDv4 for MachineGuid and `{lowercase}` HwProfileGuid, `{UPPERCASE}` UUIDv4
+  for the SQM MachineId, 8 random bytes for the volume serial, and `02:`-prefixed
+  locally administered unicast MAC for the ARP entry.
+- **Journal and rollback:** `C:\ProgramData\hwidlab\hwidctl-journal.tsv`
+  (tab-separated, header `# hwidctl journal v1`, seed line, typed records with
+  hex-encoded original data) is written atomically and flushed before any
+  mutation. `apply` refuses to run while a journal exists (exit 3);
+  `restore` undoes records in reverse order and removes the journal only after
+  every step succeeds; a failed `apply` rolls back in-process from the journal.
+  `HWIDCTL_FAIL_AFTER=N` (test hook) forces a failure after N applied steps to
+  exercise rollback; verified with N=3 and N=4.
+- **BitLocker finding:** C: is BitLocker-encrypted (XTS-AES 128, used-space
+  only, Protection Off, unlocked, no protectors). `\\.\C:` exposes the
+  decrypted NTFS view, so the patched VBR serial is visible after reboot with
+  `chkdsk` clean; `\\.\PhysicalDrive0` exposes FVE ciphertext and is never
+  used.
+- **Reboot semantics:** registry changes are immediate; the mounted Win32
+  volume serial refreshes only after reboot (raw VBR serial changes
+  immediately). After `restore` the raw VBR is restored immediately while the
+  mounted serial stays cached until reboot; after restore + reboot all default
+  baseline paths are identical again. The static ARP entry breaks guest
+  network until restore or reboot by design; `restore` deletes it, flushes the
+  cache and re-resolves the real gateway MAC (`SendARP`); gateway ping is True
+  after restore + reboot.
+- **Baseline probes extended** (`lab/capture-baseline.ps1`):
+  `registry.telemetryMachineId` and `volumeBootSectors` (`deviceId`, `oemId`,
+  `serial64` 16-hex 64-bit LE VBR serial).
+- **Tests:** `lab/build-hwidctl.ps1` compiles + runs `selftest` (46 checks:
+  hex/UTF-8/UUID/derive/serial/MAC/journal/registry strings/decimal/patch) and
+  read-only `status`; `experiments/phase2_series.py` runs the full repeatable
+  series from `vmctl reset`: health → baseline → build/selftest → apply → diff
+  (4 registry/VBR paths) → journal conflict (exit 3) → reboot → diff (adds
+  mounted volume serial) → restore → diff (mounted serial cached only) →
+  reboot → zero diffs + gateway ping → failure injection at step 4 → rollback
+  clean/zero diffs → second apply → reboot → `vmctl reset` without restore →
+  new clone differs only in SMBIOS System UUID, journal/exe absent. Evidence:
+  green series run `runs/20261224T172501Z-phase2-series/` (`summary.txt`,
+  `meta.json`), child runs in its `meta.json`; manual evidence
+  `runs/baseline-p2-*.json` and the per-step `*-apply*`, `*-restore`,
+  `*-status*`, `*-reboot*` run directories.
+- **Exit criteria met:** user-mode registry, NTFS volume serial and per-boot ARP
+  changes are journaled, reversible, rollback-safe on injected failure and
+  discarded by `vmctl reset`; matrix rows updated with the green series and
+  child evidence.
 
 ### Phase 3 — UEFI / SMBIOS layer (ARM64 first)
 
