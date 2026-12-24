@@ -1,0 +1,45 @@
+# hwid-lab host configuration. Paths are expanded relative to the repo root.
+utmctl: /Applications/UTM.app/Contents/MacOS/utmctl
+
+# UTM VMs. The source VM is treated as read-only: vmctl never stops, starts,
+# deletes or modifies it (it is only named as the clone source).
+source_vm: EyeLine Windows 11 QA
+base_vm: HWID Lab Base
+work_vm: HWID Lab Work
+
+# Refuse to clone when the host volume has less than this many GiB free.
+# APFS clones are copy-on-write, so the real cost of a fresh clone is small
+# until the clone is booted and writes into its disk image.
+min_free_gib: 8
+
+# Seconds to wait for the QEMU guest agent after starting a VM.
+start_timeout_s: 300
+
+# Default timeout for guest commands.
+exec_timeout_s: 120
+
+# Guest directory used for scripts/files pushed by vmctl.
+guest_root: 'C:\ProgramData\hwidlab'
+
+work:
+  # reset: disable Secure Boot enforcement in the work clone so Windows
+  # accepts `bcdedit /set testsigning on` for our own drivers.
+  # UTM's QEMU backend has no separate Secure Boot toggle: it boots the
+  # "-secure" EDK2 firmware whenever TPMDevice is true, and enforces Secure
+  # Boot only once keys are enrolled. Rather than touching UTM's cached config
+  # (or removing the vTPM), reset overwrites the work clone's
+  # Data/efi_vars.fd with UTM's keyless edk2-arm-vars.fd template. The
+  # firmware then starts in UEFI Setup Mode: Secure Boot reports False, the
+  # vTPM stays attached, and test signing works.
+  # Pass `vmctl reset --keep-secure-boot` for a clone that keeps the base
+  # variable store (Microsoft keys enrolled, Secure Boot on, no test signing).
+  disable_secure_boot: true
+  # Keyless variable-store template inside UTM.app/Contents/Resources/qemu/.
+  keyless_vars_template: edk2-arm-vars.fd
+  # reset: run `bcdedit /set testsigning on` and reboot after the clone boots.
+  enable_test_signing: true
+  # How long to wait for the guest agent after the testsigning reboot.
+  reboot_timeout_s: 300
+
+# `vmctl prune` defaults.
+prune_keep: 20

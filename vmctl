@@ -1,0 +1,4 @@
+#!/bin/sh
+# Convenience launcher: uses the repo-local conda env at .conda/.
+# Delete .conda/ and this wrapper simply stops working; nothing is installed globally.
+exec "$(dirname "$0")/.conda/bin/vmctl" "$@"
