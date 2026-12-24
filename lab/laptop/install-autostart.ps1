@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $T3Exe)) { throw "T3 Code executable not found: $T3Exe" }
 
-$action = New-ScheduledTaskAction -Execute $T3Exe
+$action = New-ScheduledTaskAction -Execute $T3Exe -WorkingDirectory (Split-Path -Parent $T3Exe)
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
 $principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
