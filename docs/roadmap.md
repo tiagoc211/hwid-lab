@@ -250,6 +250,25 @@ exposed by QEMU before Windows boots, verify it in-guest and prove recovery.
 - **Exit:** driver loads/unloads cleanly with Verifier, no leaks/BSODs; changes
   verified before/after; rollback via reset.
 
+**Progress (2026-12-25):** minimal KMDF non-PnP echo driver `lab/driver/HwidEcho.c`
++ `build-hwidecho.ps1` + `sign-hwidecho.ps1` + `hwidecho-test.ps1`:
+- `\Device\HwidEcho` / `\\.\HwidEcho`, two METHOD_BUFFERED IOCTLs (PING/PING
+  struct + ECHO buffer copy); loads as kernel service `HwidEcho`.
+- ARM64 build 11264 B in the VM; x64 build 11776 B in the VM. Signed with a
+  local self-signed test code-signing cert (trusted in `LocalMachine\Root`).
+- VM: smoke `SMOKE_OK=True`; 20/20 start/PING/stop/PING cycles; targeted
+  Driver Verifier (`/standard /driver HwidEcho.sys`) smoke + 10/10 cycles, no
+  bug check, `verifier /reset` + reboot → flags 0.
+- Laptop x64: signed on the laptop with its own test cert; smoke
+  `SMOKE_OK=True` (PING/ECHO OK, stop removes device, delete clean). 20-cycle
+  and Verifier runs are VM-only so far.
+- `LAB-09` Partial (non-PnP control device, no PnP add/remove), `LAB-10`
+  Partial (no trace; unload shown by sc stop + device gone), `LAB-11` Pass,
+  `LAB-12` Blocked (no dump/WinDbg session yet).
+- Still to do: identifier logic (disk serial, NIC MAC, GPU, memory), user-mode
+  loader for the eventual IOCTL interface, crash-dump capture/analysis, PnP
+  sample/cycle + laptop verifier runs.
+
 ### Phase 5 — Native x64 target
 
 - The dedicated laptop is available. The [native regression cases](test-plan.md#lab-13--lab-14--native-x64-regression)

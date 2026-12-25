@@ -20,6 +20,7 @@ sessions. `vmctl reset` affects only the work VM.
 - **Phase 3 UEFI SMBIOS app:** [`lab/uefi/SmbiosUefi.c`](lab/uefi/SmbiosUefi.c) + [`lab/uefi/`](lab/uefi/) helpers
 - **Phase 3 laptop harness:** [`lab/laptop/phase3-realhw.ps1`](lab/laptop/phase3-realhw.ps1)
 - **Phase 3 repeatable VM series:** [`experiments/phase3_series.py`](experiments/phase3_series.py)
+- **Phase 4 KMDF sample driver:** [`lab/driver/HwidEcho.c`](lab/driver/HwidEcho.c) + [`lab/driver/`](lab/driver/) helpers
 - **Toolchain provisioning (run once into base):** [`lab/provision-toolchain.ps1`](lab/provision-toolchain.ps1)
 
 ## What is set up
@@ -245,6 +246,43 @@ driven by `lab/laptop/phase3-realhw.ps1` from the laptop's T3 thread:
   on the laptop: the `chain=skip` recovery drill and `vmctl reset` (VM-only);
   other OEM firmware, other SMBIOS 2.x implementations and kernel-level
   identifiers (disk serial, NIC MAC, GPU) remain open (Phase 4/5).
+
+## Phase 4 — kernel driver (in progress)
+
+`lab/driver/HwidEcho.c` is our own minimal non-PnP KMDF driver (no EDK2/WDF
+templates), built with the WDK 26100 for ARM64 (work VM) and x64 (laptop) by
+`lab/driver/build-hwidecho.ps1`. It creates `\Device\HwidEcho`
+(`\\.\HwidEcho`) and answers two METHOD_BUFFERED IOCTLs: `0x00222000` PING
+(ABI/driver version, magic, request count) and `0x00222004` ECHO (copies the
+input buffer). `lab/driver/sign-hwidecho.ps1` creates a local self-signed
+code-signing cert (`CN=HWID Lab Test Signing`, trusted in `LocalMachine\Root`),
+signs the `.sys` and verifies the signature. `lab/driver/hwidecho-test.ps1`
+installs the kernel service, starts it, exercises PING/ECHO, stops it,
+verifies the device is gone, and deletes the service (`-Action cycles -Cycles N`
+repeats start/stop).
+
+Validated so far: VM ARM64 smoke + 20/20 cycles + targeted standard Driver
+Verifier (smoke + 10/10 cycles, no bug check, cleared on next boot); laptop x64
+smoke `SMOKE_OK=True` with its own test cert. Evidence:
+`runs/20261225T054421Z-hwidecho-smoke`, `runs/20261225T054510Z-hwidecho-cycles`,
+`runs/20261225T054943Z-hwidecho-verifier-smoke`,
+`runs/20261225T055017Z-hwidecho-verifier-cycles`. Still to do: identifier logic
+(disk serial, NIC MAC, GPU, memory), user-mode loader, crash-dump analysis
+(LAB-12), laptop cycles/Verifier. See [`docs/test-plan.md`](docs/test-plan.md)
+`LAB-09..12` and [`docs/roadmap.md`](docs/roadmap.md).
+
+### Current identifier-layer state on the laptop (2026-12-25)
+
+- UEFI SMBIOS layer: auto-patches every boot (9 baseline paths: UUID, system
+  serial, BIOS serial, SKU, family, baseboard serial, chassis serial, DIMM
+  serial/part).
+- User-mode layer (persistent, journaled, no-ARP): 3 registry paths (MachineGuid,
+  HwProfileGuid, SQM MachineId) + C: NTFS volume boot-sector serial (mounted
+  serial updates after reboot) — 5 more baseline paths, 14 total vs the clean
+  baseline. `hwidctl.exe restore` undoes it; `-Step bootorder -Move after-bootmgr`
+  stops the SMBIOS auto-patch.
+- Not yet covered: disk serials, NIC MAC, GPU, memory (kernel driver logic),
+  ARP is per-boot and off by default in the persistent layer.
 
 ## How Secure Boot / test signing works here
 

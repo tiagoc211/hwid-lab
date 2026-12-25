@@ -22,8 +22,11 @@ foreach ($arch in 'x64', 'arm64', 'x86') {
         Where-Object { $_.FullName -match ('\\' + $arch + '\\') } | Sort-Object FullName -Descending | Select-Object -First 1
     if ($c) { $signtool = $c.FullName; break }
 }
-if (-not $signtool) { throw "signtool.exe not found under $KitsBin" }
-Write-Output ("signtool_arch=" + (Split-Path (Split-Path $signtool -Parent) -Leaf))
+if ($signtool) {
+    Write-Output ("signtool_arch=" + (Split-Path (Split-Path $signtool -Parent) -Leaf))
+} else {
+    Write-Output "signtool_missing_scan=True"
+}
 
 # Find or create the test code-signing certificate in LocalMachine\My.
 $cert = Get-ChildItem 'Cert:\LocalMachine\My' |
@@ -51,7 +54,8 @@ foreach ($store in 'Root', 'TrustedPublisher') {
         $trust[$store] = [bool](Get-ChildItem $loc | Where-Object { $_.Thumbprint -eq $cert.Thumbprint })
     } catch {
         $trust[$store] = $false
-        Write-Output ("trust_import_error_" + $store + "=" + ($_.Exception.Message -replace '\s+', ' ').Substring(0, [Math]::Min(120, ($_.Exception.Message -replace '\s+', ' ').Length)))
+        $m = ($_.Exception.Message -replace '\s+', ' ')
+        Write-Output ("trust_import_error_" + $store + "=" + $m.Substring(0, [Math]::Min(120, $m.Length)))
     }
 }
 Write-Output ("trusted_root=" + $trust['Root'])
@@ -63,10 +67,23 @@ if (-not (Test-Path -LiteralPath $Pfx)) {
     Export-PfxCertificate -Cert $cert -FilePath $Pfx -Password $sec -Force | Out-Null
 }
 
-& $signtool sign /fd sha256 /f $Pfx /p $PfxPassword /v $Sys 2>&1 | ForEach-Object { $_.ToString() } | Select-Object -Last 4
-Write-Output ("signtool_rc=" + $LASTEXITCODE)
+$signedOk = $false
+if ($signtool) {
+    & $signtool sign /fd sha256 /f $Pfx /p $PfxPassword /v $Sys 2>&1 | ForEach-Object { $_.ToString() } | Select-Object -Last 4
+    Write-Output ("signtool_rc=" + $LASTEXITCODE)
+    $signedOk = ($LASTEXITCODE -eq 0)
+} else {
+    Write-Output "signtool_missing=True"
+    try {
+        $ps = Set-AuthenticodeSignature -FilePath $Sys -Certificate $cert -HashAlgorithm SHA256 -ErrorAction Stop
+        Write-Output ("ps_sign_status=" + [string]$ps.Status)
+        $signedOk = ([string]$ps.Status -eq 'Valid')
+    } catch {
+        Write-Output ("ps_sign_error=" + ($_.Exception.Message -replace '\s+', ' '))
+    }
+}
 $sig = Get-AuthenticodeSignature -FilePath $Sys
 Write-Output ("sig_status=" + [string]$sig.Status)
 Write-Output ("sig_subject_match=" + ($sig.SignerCertificate -and $sig.SignerCertificate.Subject -eq $Subject))
-if ($LASTEXITCODE -ne 0 -or [string]$sig.Status -ne 'Valid') { exit 1 }
+if (-not $signedOk -or [string]$sig.Status -ne 'Valid') { exit 1 }
 exit 0

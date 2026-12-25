@@ -291,15 +291,85 @@ be concluded for real hardware. Evidence:
 
 ### LAB-09..LAB-12 — Driver lab and crash analysis
 
-`LAB-09` PnP/IO 20 cycles, `LAB-10` unload evidence, `LAB-11` targeted Driver
-Verifier, `LAB-12` dump readiness with matching symbols.
+Minimal non-PnP KMDF sample driver (`lab/driver/HwidEcho.c`, built by
+`lab/driver/build-hwidecho.ps1`): a control device `\Device\HwidEcho`
+(`\\.\HwidEcho`) with two METHOD_BUFFERED IOCTLs — `0x00222000` PING returns
+`{ABI 1, driver version 0x00010000, magic 0x4F444957, request count}` and
+`0x00222004` ECHO copies the input buffer to the output buffer. Signed by
+`lab/driver/sign-hwidecho.ps1` with a local self-signed code-signing cert
+(`CN=HWID Lab Test Signing`, trusted in `LocalMachine\Root`) — test signing
+mode accepts it with Secure Boot off. `lab/driver/hwidecho-test.ps1` installs
+the kernel service, starts it, runs PING+ECHO, stops it, verifies the device is
+gone (open fails error 2) and deletes the service; `-Action cycles -Cycles N`
+repeats start/PING/stop/PING.
 
-Blocked until Phase 4 (ARM64 KMDF driver + user-mode loader + dump analysis
-tooling). The toolchain (WDK 26100, `wdm.h`/`Wdf.h`, test signing) is now in
-place in the base; the remaining blocker is the driver work itself. Use
-`./vmctl reset` between cycles; pull `C:\Windows\Minidump\*.dmp` and
-`C:\Windows\MEMORY.DMP` with `./vmctl pull` before resetting after a bug check.
-Guest `dumpMode=3` already set.
+Status 2026-12-25:
+- **Build:** ARM64 in the VM (`HwidEcho.sys` 11264 B) and x64 cross-build in
+  the VM (`HwidEcho-x64.sys` 11776 B); the x64 binary was signed and run on
+  the laptop (which also has SDK + WDK 26100 installed).
+- **VM ARM64:** smoke `SMOKE_OK=True` (`ping_ok`, `echo_ok`, stop, device gone,
+  delete); cycles 20/20 (`cycles_pass=20 cycles_fail=0`).
+- **Laptop x64:** smoke `SMOKE_OK=True` (`install_rc=0`, `start_rc=0`,
+  `ping_ok=True`, `echo_ok=True`, `stop_rc=0`, `open_after_stop_failed=True`,
+  `delete_rc=0`).
+- **Driver Verifier (VM):** `verifier /standard /driver HwidEcho.sys`, reboot,
+  smoke OK + cycles 10/10, no bug check; `verifier /reset` + reboot →
+  `Verifier Flags: 0x00000000` (session cleared on next boot).
+- **LAB-09 Partial:** 20 start/stop cycles and PING/ECHO succeeded; the sample
+  is a non-PnP control-device driver, so PnP add/remove is not exercised.
+- **LAB-10 Partial:** unload evidenced by `sc stop` rc=0 → service Stopped and
+  the device symlink gone; no ETW/kernel trace captured.
+- **LAB-11 Pass:** targeted standard Verifier run above (no bug check or
+  violation; next boot cleared).
+- **LAB-12 Blocked:** no crash dump exists and no WinDbg/symbol session has
+  been opened yet (`dumpMode=3` is enabled; pull `C:\Windows\Minidump\*.dmp`
+  and `C:\Windows\MEMORY.DMP` with `./vmctl pull` before resetting after a bug
+  check).
+
+Evidence (VM): `runs/20261225T054115Z-build-hwidecho`,
+`runs/20261225T054701Z-build-hwidecho-x64`, `runs/20261225T054323Z-sign-hwidecho`,
+`runs/20261225T054421Z-hwidecho-smoke`, `runs/20261225T054510Z-hwidecho-cycles`,
+`runs/20261225T054943Z-hwidecho-verifier-smoke`,
+`runs/20261225T055017Z-hwidecho-verifier-cycles`. Laptop: driver files under
+`C:\hwid-lab\lab\driver` and `C:\ProgramData\hwidlab\driver\HwidEcho.sys`,
+test cert in `LocalMachine\My`/`Root`, transcript in the laptop thread; local
+copies in `runs/realhw/phase3/` not applicable (driver smoke was reported as
+tokens only).
+
+Commands:
+
+```sh
+# build both arches in the VM
+./vmctl push --vm work lab/driver/HwidEcho.c 'C:\ProgramData\hwidlab\driver\HwidEcho.c'
+./vmctl run-ps --vm work --timeout 300 --label build-hwidecho lab/driver/build-hwidecho.ps1
+./vmctl run-ps --vm work --timeout 300 --label build-hwidecho-x64 lab/driver/build-hwidecho.ps1 -- -Arch x64 -Out 'C:\ProgramData\hwidlab\driver\HwidEcho-x64.sys'
+# sign the built driver with a local test cert (once), then smoke/cycles
+./vmctl run-ps --vm work --timeout 120 --label sign-hwidecho lab/driver/sign-hwidecho.ps1
+./vmctl run-ps --vm work --timeout 180 --label hwidecho-smoke lab/driver/hwidecho-test.ps1 -- -Action smoke
+./vmctl run-ps --vm work --timeout 240 --label hwidecho-cycles lab/driver/hwidecho-test.ps1 -- -Action cycles -Cycles 20
+# targeted Driver Verifier (reboot after enable and after reset)
+./vmctl exec --vm work --timeout 60 -- cmd.exe /c "verifier /standard /driver HwidEcho.sys"
+./vmctl exec --vm work --timeout 20 -- cmd.exe /c "shutdown /r /t 0 /f"; sleep 10; ./vmctl start --vm work --timeout 300
+./vmctl run-ps --vm work --timeout 180 --label hwidecho-verifier-smoke lab/driver/hwidecho-test.ps1 -- -Action smoke
+./vmctl run-ps --vm work --timeout 240 --label hwidecho-verifier-cycles lab/driver/hwidecho-test.ps1 -- -Action cycles -Cycles 10
+./vmctl exec --vm work --timeout 60 -- cmd.exe /c "verifier /reset"
+./vmctl exec --vm work --timeout 20 -- cmd.exe /c "shutdown /r /t 0 /f"; sleep 10; ./vmctl start --vm work --timeout 300
+./vmctl exec --vm work --timeout 60 -- cmd.exe /c "verifier /querysettings"   # Verifier Flags: 0x00000000
+```
+
+Build notes (applies to the driver): WDF 1.17 headers live under
+`Windows Kits\10\Include\wdf\kmdf\1.17`, libs under `Lib\wdf\kmdf\<arch>\1.17`;
+link `/ENTRY:FxDriverEntry` with `WdfDriverEntry.lib WdfLdr.lib ntoskrnl.lib
+wdmsec.lib` plus the kernel GS lib (`bufferoverflowfastfailk.lib` for arm64,
+`BufferOverflowK.lib` for x64) because the WDF stub references
+`__security_init_cookie`; keep intrinsics enabled (`/Oi`, do not pass `/Oi-`)
+so `InterlockedIncrement` resolves on arm64; disable warning C4324 around
+`<wdf.h>`; the `EVT_WDF_*` callbacks are declared by the macros, so define
+them without `static`; `sc start` of an unsigned driver fails 577 even with
+testsigning on — sign it and trust the cert in `LocalMachine\Root` first.
+`Import-Certificate` to `LocalMachine\TrustedPublisher` can be denied in a
+non-interactive session; `LocalMachine\Root` is sufficient for the driver to
+load in testsigning mode (VM evidence). Guest `dumpMode=3` already set.
 
 ### LAB-13 / LAB-14 — Native x64 regression
 

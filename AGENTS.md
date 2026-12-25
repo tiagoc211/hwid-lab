@@ -194,6 +194,36 @@ Config lives at `\EFI\hwidlab\smbios-config.txt` on the ESP; app outputs
 parameters. A fresh reset clone has no `C:\ProgramData\hwidlab\uefi` and no
 custom firmware entries; push/build/stage again after every reset.
 
+Phase 4 driver (`lab/driver/HwidEcho.c` + helpers):
+
+```sh
+# build ARM64 in the VM (x64: -Arch x64 -Out ...\HwidEcho-x64.sys)
+./vmctl push --vm work lab/driver/HwidEcho.c 'C:\ProgramData\hwidlab\driver\HwidEcho.c'
+./vmctl run-ps --vm work --timeout 300 --label build-hwidecho lab/driver/build-hwidecho.ps1
+# sign with a local test cert (CN=HWID Lab Test Signing; trusted in LocalMachine\Root)
+./vmctl run-ps --vm work --timeout 120 --label sign-hwidecho lab/driver/sign-hwidecho.ps1
+# install service HwidEcho, start, PING+ECHO on \\.\HwidEcho, stop, device gone, delete
+./vmctl run-ps --vm work --timeout 180 --label hwidecho-smoke lab/driver/hwidecho-test.ps1 -- -Action smoke
+./vmctl run-ps --vm work --timeout 240 --label hwidecho-cycles lab/driver/hwidecho-test.ps1 -- -Action cycles -Cycles 20
+# targeted Driver Verifier (reboot after enabling and after reset)
+./vmctl exec --vm work --timeout 60 -- cmd.exe /c "verifier /standard /driver HwidEcho.sys"
+./vmctl exec --vm work --timeout 20 -- cmd.exe /c "shutdown /r /t 0 /f"; sleep 10; ./vmctl start --vm work --timeout 300
+./vmctl run-ps --vm work --timeout 180 --label hwidecho-verifier-smoke lab/driver/hwidecho-test.ps1 -- -Action smoke
+./vmctl run-ps --vm work --timeout 240 --label hwidecho-verifier-cycles lab/driver/hwidecho-test.ps1 -- -Action cycles -Cycles 10
+./vmctl exec --vm work --timeout 60 -- cmd.exe /c "verifier /reset"
+./vmctl exec --vm work --timeout 20 -- cmd.exe /c "shutdown /r /t 0 /f"; sleep 10; ./vmctl start --vm work --timeout 300
+./vmctl exec --vm work --timeout 60 -- cmd.exe /c "verifier /querysettings"   # expect Verifier Flags: 0x00000000
+```
+
+Result so far (2026-12-25): ARM64 `HwidEcho.sys` 11264 B and x64 `HwidEcho-x64.sys`
+11776 B build clean (`/GS- /W4 /WX /Zl`; WDK KMDF 1.17 headers/libs under
+`Windows Kits\10\Include\wdf\kmdf\1.17` and `Lib\wdf\kmdf\<arch>\1.17`); VM
+smoke + 20/20 cycles + targeted Verifier (smoke + 10/10 cycles, no bug check,
+cleared on next boot). Laptop x64: same x64 `.sys` delivered over the LAN
+relay, signed with the laptop's own test cert (`trusted_root=True`,
+`trusted_publisher=True`, `signtool_rc=0`, `sig_status=Valid`), smoke
+`SMOKE_OK=True` (PING/ECHO OK, stop removes device, delete clean).
+
 ### Work profiles (Secure Boot / test signing)
 
 UTM's QEMU backend has **no separate Secure Boot setting**: it boots its
@@ -435,6 +465,33 @@ Rules for VM experiments:
   (`manufacturer`, `serialNumber`, `version`, `smbiosAssetTag` from
   `Win32_SystemEnclosure`); `Win32_ComputerSystemProduct.SKUNumber` is not the
   Type 1 SKU surface.
+- **Laptop persistent user-mode layer (2026-12-25, later same day):**
+  `hwidctl.exe apply --seed laptop-p2-persist-20261225 --skip-arp` (through
+  `lab/laptop/phase2-realhw.ps1 -Step apply -Layers no-arp -CaptureAfter
+  -ThenReboot`) wrote 3 registry values + C: VBR serial (journal 4 records,
+  no ARP). After reboot the laptop baseline differed from the SMBIOS-patched
+  clean baseline (`p3-auto2-baseline-after.json`) in exactly 5 paths
+  (registry.value.machineGuid / hardwareProfileGuid / telemetryMachineId,
+  volumeBootSectors.value[0].serial64, volumes.value[0].serialNumber) and from
+  the original clean baseline (`p3-before-baseline-before.json`) in exactly
+  14 (9 SMBIOS + those 5). Evidence: `runs/realhw/phase3/p3-p2persist-*`
+  (gitignored), laptop `C:\hwid-lab\runs\realhw\20261225T053108Z-p2persist`.
+  Journal is present (`journal_exists=True`, 4 records) so `restore` can undo.
+- **Phase 4 started (2026-12-25):** minimal KMDF non-PnP echo driver
+  `lab/driver/HwidEcho.c` (+ `build-hwidecho.ps1`, `sign-hwidecho.ps1`,
+  `hwidecho-test.ps1`). Control device `\Device\HwidEcho` (`\\.\HwidEcho`);
+  IOCTLs `0x00222000` PING (`{ABI 1, ver 0x00010000, magic 0x4F444957, count}`)
+  and `0x00222004` ECHO. ARM64 11264 B / x64 11776 B; signed with a local
+  self-signed code-signing cert (`CN=HWID Lab Test Signing`, trusted in
+  `LocalMachine\Root`). VM: smoke `SMOKE_OK=True`; 20/20 cycles; targeted
+  standard Driver Verifier smoke + 10/10 cycles, no bug check; reset + reboot
+  → flags 0. Laptop x64 (via relay): signed with its own cert
+  (`trusted_root=True`, `trusted_publisher=True`), smoke `SMOKE_OK=True`.
+  Evidence VM: `runs/20261225T054115Z-build-hwidecho`,
+  `runs/20261225T054701Z-build-hwidecho-x64`, `runs/20261225T054323Z-sign-hwidecho`,
+  `runs/20261225T054421Z-hwidecho-smoke`, `runs/20261225T054510Z-hwidecho-cycles`,
+  `runs/20261225T054943Z-hwidecho-verifier-smoke`,
+  `runs/20261225T055017Z-hwidecho-verifier-cycles`.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).
@@ -478,16 +535,20 @@ Rules for VM experiments:
   ARM64, `SecureBoot=False`, VBS 0, `dumpMode=3`, 1 disk, 1 adapter, 1 memory
   device; TPM probe remains `unknown`/`TpmWmiException` (record, not fatal).
 - Matrix: LAB-00..LAB-06 Pass, LAB-07 Pass (VM + HP OMEN laptop), LAB-08
-  Partial (QEMU virtual hardware only; no SMBIOS Type 2, no monitors), LAB-09..12
-  Blocked (Phase 4), LAB-13/14 Blocked (native regression prerequisites, see
-  `docs/test-plan.md`), LAB-15 Pass, LAB-16..LAB-20 Pass on `HWID Lab Work`
+  Partial (QEMU virtual hardware only; no SMBIOS Type 2, no monitors), LAB-09
+  Partial (VM + laptop x64 driver smoke; non-PnP, no PnP add/remove), LAB-10
+  Partial (unload shown by sc stop rc=0 + device gone; no trace), LAB-11 Pass
+  (VM targeted standard Verifier; next boot cleared), LAB-12 Blocked (no dump
+  + WinDbg session yet), LAB-13/14 Blocked (native regression prerequisites,
+  see `docs/test-plan.md`), LAB-15 Pass, LAB-16..LAB-20 Pass on `HWID Lab Work`
   (Phase 2 VM), `LAB-16..LAB-19` Pass on `Dedicated x64 laptop` (Phase 2
   user-mode), LAB-21..LAB-25 Pass on `HWID Lab Work` (Phase 3 VM), LAB-26 Pass
   on `Dedicated x64 laptop` (Phase 3 auto-every-boot), plus laptop rows for
   LAB-07, LAB-21..LAB-23 Pass (Phase 3 real-hardware SMBIOS; `LAB-24`/`LAB-25`
   are VM-only and were not run on the laptop).
-- Not yet done: Phase 4 kernel driver (ARM64 VM + x64 laptop; disk serial, NIC
-  MAC, GPU, more registry IDs), other OEM-firmware SMBIOS validation, broader
+- Not yet done: Phase 4 identifier logic in the driver (disk serial, NIC MAC,
+  GPU, memory), a user-mode loader/IOCTL interface for it, crash-dump
+  capture/analysis (`LAB-12`), other OEM-firmware SMBIOS validation, broader
   native regression. See `docs/roadmap.md`.
 - GitHub remote `origin` → `https://github.com/tiagoc211/hwid-lab` (private),
   `main`; `gh` is authenticated as `tiagoc211`.
@@ -611,3 +672,27 @@ Rules for VM experiments:
   GUID-shaped `{...}`) or it silently drops Windows Boot Manager from the
   order; Windows Boot Manager re-added itself on the next boot after the
   first bad reorder.
+- Phase 4 KMDF driver specifics: WDF 1.17 headers are under
+  `Windows Kits\10\Include\wdf\kmdf\1.17` and libs under
+  `Lib\wdf\kmdf\<arch>\1.17` (`WdfDriverEntry.lib`, `WdfLdr.lib`); link
+  `/DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /MACHINE:<X64|ARM64>` with
+  `WdfDriverEntry.lib WdfLdr.lib ntoskrnl.lib wdmsec.lib` plus the kernel GS
+  lib (`bufferoverflowfastfailk.lib` arm64, `BufferOverflowK.lib` x64) or
+  `__security_init_cookie` (referenced by `WdfDriverEntry.lib(stub.obj)`) is
+  unresolved. Keep compiler intrinsics ON (no `/Oi-`), otherwise
+  `InterlockedIncrement` becomes an unresolved `_InterlockedIncrement` on
+  arm64. Disable C4324 around `<wdf.h>` (WDF headers trip `/WX`); define the
+  `EVT_WDF_*` callbacks without `static` (the macros prototype them extern).
+  `sc start` on an unsigned driver fails error 577 even with testsigning on;
+  `lab/driver/sign-hwidecho.ps1` creates `CN=HWID Lab Test Signing` in
+  `LocalMachine\My`, trusts the public cert in `LocalMachine\Root`
+  (`TrustedPublisher` import may be denied non-interactively; `Root` is
+  enough), exports a PFX and runs `signtool sign /fd sha256` (or falls back to
+  `Set-AuthenticodeSignature` if signtool is absent). Laptop has SDK + WDK +
+  signtool installed; the x64 `.sys` can also be cross-built in the VM and
+  delivered via the relay. Driver test script needs the signed file at
+  `C:\ProgramData\hwidlab\driver\HwidEcho.sys`; the test copies it to
+  `C:\Windows\System32\drivers\HwidEcho.sys`, `sc create ... type= kernel
+  start= demand`, starts, PINGs, stops, checks the open fails (error 2),
+  deletes. Verifier: `verifier /standard /driver HwidEcho.sys`, reboot, run
+  smoke/cycles, `verifier /reset`, reboot, `verifier /querysettings` → flags 0.
