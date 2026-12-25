@@ -186,41 +186,61 @@ exposed by QEMU before Windows boots, verify it in-guest and prove recovery.
   chainloads `\EFI\Microsoft\Boot\bootmgfw.efi` with `LoadImage`/`StartImage`
   because returning to firmware idles instead of continuing to Windows.
 - Patch mode rewrites a copy of the table from a seed: Type 1 serial, UUID,
-  SKU and family; Type 2/3 serial; Type 17 serial and part number. Rebuilt
-  table + SMBIOS3/2.1 entry point(s) are allocated as `EfiRuntimeServicesData`
-  below 4 GiB (`AllocateMaxAddress`) and installed with
-  `InstallConfigurationTable` (`EfiLoaderData` pages were reclaimed by Windows
-  and made `mssmbios` reject the table — see `docs/test-plan.md`).
-- Windows accepts the rebuilt table: `GetSystemFirmwareTable('RSMB')` payload
-  equals the app's `smbios-raw-after.bin` byte-for-byte (376 → 457 bytes,
-  `mssmbios\Data\SMBiosData` 384 → 465 bytes) and the baseline diff is exactly
-  8 SMBIOS-derived paths (system UUID, system serial/bios serial, system SKU
-  via `Win32_ComputerSystem.SystemSKUNumber`, system family, chassis serial,
-  DIMM serial, DIMM part). Counts are unchanged (`system=1, board=0, chassis=1,
-  memoryDevice=1`). A normal reboot restores the original table with zero
-  diffs; no journal is needed. `copy` mode re-installs an unchanged relocated
-  table (relocation self-test); `fields=` isolates single fields.
-- Recovery proven: `chain=skip` makes the app return to firmware which idles
-  (agent never answers); `vmctl stop --vm work --kill` + `vmctl start --vm
-  work` boots Windows directly because the one-shot `bootsequence` was consumed,
-  and `vmctl reset` discards the custom firmware entry and staged ESP files
-  (only the new clone's System UUID differs).
-- Green series: `runs/20261225T030720Z-phase3-series/`
-  (`experiments/phase3_series.py`: reset → build ARM64+x64 → probe → patch →
-  normal-reboot revert → recovery drill → reset). Manual evidence:
-  `runs/phase3/` (`probe1/`, `patch1/` failed allocation, `patch2/` fixed,
-  `chainskip/`). Matrix: `LAB-07` Pass, `LAB-21..LAB-25` Pass on `HWID Lab
-  Work`. Scope is QEMU/OVMF only: OEM firmware quirks and SMBIOS 2.x entry
-  points are untested; the x64 image cross-builds but has not been booted on
-  the laptop (Phase 5).
+  SKU and family; Type 2 serial; Type 3 serial; populated Type 17 serial and
+  part number (Size != 0; empty slots skipped). Rebuilt table + SMBIOS3/2.1
+  entry point(s) are allocated as `EfiRuntimeServicesData` below 4 GiB
+  (`AllocateMaxAddress`) and installed with `InstallConfigurationTable`
+  (`EfiLoaderData` pages were reclaimed by Windows and made `mssmbios` reject
+  the table — see `docs/test-plan.md`). Default `fields=0x1F` (all fields).
+  Parser limits: 192 structures, 24 strings/record, 255-byte strings (raised
+  from 16/64 for the HP table's 72-char Type 41 string and 16-string record).
+- **VM:** Windows accepts the rebuilt table: `GetSystemFirmwareTable('RSMB')`
+  payload equals the app's `smbios-raw-after.bin` byte-for-byte (376 → 457
+  bytes, `mssmbios\Data\SMBiosData` 384 → 465 bytes) and the baseline diff is
+  exactly 8 SMBIOS-derived paths (`applied=7 skipped=1`; no Type 2 in OVMF).
+  Counts are unchanged (`system=1, board=0, chassis=1, memoryDevice=1`). A
+  normal reboot restores the original table with zero diffs; no journal is
+  needed. Recovery proven: `chain=skip` makes the app return to firmware which
+  idles (agent never answers); `vmctl stop --vm work --kill` + `vmctl start
+  --vm work` boots Windows directly because the one-shot `bootsequence` was
+  consumed, and `vmctl reset` discards the custom firmware entry and staged ESP
+  files (only the new clone's System UUID differs).
+- **HP OMEN x64 laptop (AMI BIOS F.09, SMBIOS 3.2, SMBIOS3 + 2.x EPS):** with
+  the user's approval Secure Boot was disabled in BIOS and test signing enabled
+  (`lab/laptop/phase3-realhw.ps1`; x64 `smbios-x64.efi` 26624 B). Probe: 51
+  structures / 3477 B, `parse rc=0`, raw-before == Windows payload. Patch (seed
+  `phase3-laptop`): `dimms=1 applied=8 skipped=1` (empty DIMM slot skipped),
+  3477 → 3461 B, both entry points installed rc 0, Windows raw 3469 B ==
+  `raw-after` + header, baseline diff = 9 seed-derived paths (adds
+  `Win32_BaseBoard` serial). Plain reboot reverts (raw 3485 B, diff 0).
+  **Auto-every-boot:** `{fwbootmgr}` displayorder = HWID Lab entry first,
+  `{bootmgr}` second, HP entries after; two plain reboots (`auto1`, `auto2`)
+  auto-ran patch mode with identical 9-path diffs and Windows == `raw-after`.
+  The laptop now behaves like a permanent SMBIOS spoofer on every boot while
+  firmware flash is untouched (`-Step bootorder -Move after-bootmgr` reverts to
+  plain Windows boots).
+- Green VM series: `runs/20261225T050123Z-phase3-series/`
+  (`experiments/phase3_series.py`: reset → build
+  ARM64+x64 → probe → patch → normal-reboot revert → recovery drill → reset).
+  Manual/VM evidence: `runs/phase3/` (`probe1/`, `patch1/` failed allocation,
+  `patch2/` fixed, `chainskip/`). Laptop raw evidence: `runs/realhw/phase3/`
+  (`p3-before-*`, `p3-probe2-*`, `p3-patch2-*`, `p3-revert-*`, `p3-auto1-*`,
+  `p3-auto2-*`). Matrix: `LAB-07`, `LAB-21..LAB-26` Pass on the laptop, plus
+  the VM rows. Scope: QEMU/OVMF and this HP OMEN; other OEM firmware, other
+  SMBIOS 2.x implementations and live anti-cheat detection are untested; the
+  laptop `chain=skip` drill was not run.
 - **Exit criteria met:** SMBIOS changes are observable in-guest before/after,
-  reproducible from reset (not a UEFI shell/startup.nsh — a one-shot firmware
-  boot entry was used instead), and boot-loop/firmware-idle recovery is proven.
+  reproducible from reset, and validated on real HP OMEN hardware including
+  auto-every-boot; boot-loop/firmware-idle recovery is proven in the VM.
 
-### Phase 4 — ARM64 kernel driver (test signing)
+### Phase 4 — Kernel driver (ARM64 VM + x64 laptop, test signing)
 
-- WDK 10.0.26100.1+ supports ARM64 targets. Start from a minimal KMDF driver
-  (Echo-style) and a user-mode loader; load/unload under the test-signed profile.
+- Both targets now allow our own test-signed drivers for lab use: the ARM64
+  work VM (`vmctl reset`) and the HP OMEN x64 laptop (Secure Boot disabled by
+  the user, testsigning on; `Confirm-SecureBootUEFI` False, BitLocker off).
+- WDK 10.0.26100.1+ supports ARM64 and x64 targets. Start from a minimal KMDF
+  driver (Echo-style) and a user-mode loader; load/unload under the test-signed
+  profile. Iterate in the ARM64 VM, then validate x64 natively on the laptop.
 - Exercise load/unload cycles, Driver Verifier, crash-dump capture + analysis
   (WinDbg on a second machine/VM or offline `cdb`/WinDbg via a cloud/analysis
   VM; host is macOS).

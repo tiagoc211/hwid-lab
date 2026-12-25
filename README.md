@@ -18,6 +18,7 @@ sessions. `vmctl reset` affects only the work VM.
 - **HwidCtl build + selftest driver:** [`lab/build-hwidctl.ps1`](lab/build-hwidctl.ps1)
 - **Phase 2 repeatable VM series:** [`experiments/phase2_series.py`](experiments/phase2_series.py)
 - **Phase 3 UEFI SMBIOS app:** [`lab/uefi/SmbiosUefi.c`](lab/uefi/SmbiosUefi.c) + [`lab/uefi/`](lab/uefi/) helpers
+- **Phase 3 laptop harness:** [`lab/laptop/phase3-realhw.ps1`](lab/laptop/phase3-realhw.ps1)
 - **Phase 3 repeatable VM series:** [`experiments/phase3_series.py`](experiments/phase3_series.py)
 - **Toolchain provisioning (run once into base):** [`lab/provision-toolchain.ps1`](lab/provision-toolchain.ps1)
 
@@ -169,9 +170,9 @@ covered by Phase 3 below.
 
 `lab/uefi/SmbiosUefi.c` is our own freestanding UEFI application (MSVC
 `/SUBSYSTEM:EFI_APPLICATION`, no EDK2/CRT) built in-guest by
-`lab/uefi/build-smbios.ps1` for ARM64 (default) and x64 (cross-build check).
-It runs as a **one-shot firmware boot application**: `lab/uefi/stage-smbios.ps1`
-copies it to the ESP with a config file and arms a copied `{bootmgr}` entry via
+`lab/uefi/build-smbios.ps1` for ARM64 (default) and x64. It runs as a
+**firmware boot application**: `lab/uefi/stage-smbios.ps1` copies it to the ESP
+with a config file and arms a copied `{bootmgr}` entry via
 `bcdedit /set {fwbootmgr} bootsequence`; the firmware runs it once, the app
 writes a report + raw table to the ESP and chainloads
 `\EFI\Microsoft\Boot\bootmgfw.efi` (returning to firmware idles instead of
@@ -179,13 +180,16 @@ booting Windows).
 
 Modes (in `\EFI\hwidlab\smbios-config.txt`): `probe` (report + raw table only),
 `patch` (rewrite a copy of the table from `seed`: Type 1 serial/UUID/SKU/family,
-Type 2/3 serial, Type 17 serial/part; reinstall via `InstallConfigurationTable`
-in runtime pages below 4 GiB), `copy` (unchanged relocated table), plus
-`fields=<bitmask>` and `chain=skip` diagnostics. Windows accepts the rebuilt
-table: `GetSystemFirmwareTable('RSMB')` equals the app's `smbios-raw-after.bin`
-byte-for-byte and exactly 8 baseline paths change (system UUID, system/bios
-serial, system SKU, system family, chassis serial, DIMM serial + part); a
-normal reboot restores the original table with zero diffs (volatile, no journal).
+Type 2 serial, Type 3 serial, populated Type 17 serial/part — empty DIMM slots
+with Size 0 are skipped; reinstall via `InstallConfigurationTable` in runtime
+pages below 4 GiB), `copy` (unchanged relocated table), plus
+`fields=<bitmask>` (default `0x1F`, all fields) and `chain=skip` diagnostics.
+Windows accepts the rebuilt table: `GetSystemFirmwareTable('RSMB')` equals the
+app's `smbios-raw-after.bin` byte-for-byte and the baseline diff is exactly the
+SMBIOS-derived paths — 8 on QEMU/OVMF (no Type 2 baseboard), 9 on the HP OMEN
+laptop (adds baseboard serial: system UUID, system/BIOS serial, system SKU,
+system family, baseboard, chassis, DIMM serial + part). A normal reboot without
+the app restores the original table with zero diffs (volatile, no journal).
 
 ```sh
 ./vmctl reset
@@ -207,11 +211,40 @@ reboot (original table back, zero diffs) → recovery drill (`chain=skip`: app
 returns to firmware, agent never answers; `vmctl stop --vm work --kill` +
 `./vmctl start --vm work` boots Windows without a reset) → `vmctl reset` (only
 the new clone's System UUID differs; no `HWID Lab UEFI` firmware entry and no
-ESP `\EFI\hwidlab` files). Green run: `runs/20261225T030720Z-phase3-series/`.
-See [`docs/test-plan.md`](docs/test-plan.md) for the procedure and
-`lab/TestMatrix.csv` rows `LAB-07`, `LAB-21..LAB-25`. Scope is QEMU/OVMF only;
-OEM firmware, SMBIOS 2.x entry points and booting the x64 image on the laptop
-are still open.
+ESP `\EFI\hwidlab` files). Latest green VM run: `runs/20261225T050123Z-phase3-series/`
+(ARM64 30,720 B, x64 26,624 B, `fields=0x1F`). See
+[`docs/test-plan.md`](docs/test-plan.md) for the procedure and
+`lab/TestMatrix.csv` rows `LAB-07`, `LAB-21..LAB-26`.
+
+### Real laptop (HP OMEN 15-dc0xxx, AMI BIOS F.09) — validated
+
+With the user's approval the laptop's Secure Boot was disabled in BIOS and test
+signing enabled; Secure Boot stays off, testsigning on, BitLocker off. The x64
+image (`smbios-x64.efi`, 26,624 B) was delivered over a temporary LAN relay and
+driven by `lab/laptop/phase3-realhw.ps1` from the laptop's T3 thread:
+
+- **Probe:** the HP table has 51 structures / 3477 B, SMBIOS 3.2 with both
+  SMBIOS3 and SMBIOS 2.x entry points, a 72-char Type 41 string, a 16-string
+  record and an empty Type 17 slot — which forced parser limits to 255-byte
+  strings / 24 strings and populated-only DIMM indexing. After the fix:
+  `parse rc=0`, raw-before == Windows `RSMB` payload (3485 B with header).
+- **Patch** (seed `phase3-laptop`, `fields=0x1F`): `applied=8 skipped=1` (empty
+  DIMM slot skipped), table 3477 → 3461 B, both SMBIOS3 and SMBIOS2 entry points
+  installed rc 0, Windows raw 3469 B == `raw-after` + header, baseline diff =
+  exactly the 9 seed-derived paths. A plain reboot reverts to the original table
+  (baseline diff 0).
+- **Auto-every-boot:** the laptop's firmware boot order is now `HWID Lab UEFI
+  SMBIOS` first, `{bootmgr}` second, then the HP entries. Two plain reboots
+  (`auto1`, `auto2`) ran the app in patch mode automatically with the same
+  9-path diff and Windows == `raw-after` — the laptop behaves like a permanent
+  SMBIOS spoofer while the real firmware flash is untouched. To stop it, run
+  `lab/laptop/phase3-realhw.ps1 -Step bootorder -Move after-bootmgr` (then
+  delete the entry / ESP folder if desired). Real per-boot firmware noise:
+  4 bytes in Type 4 CPU voltage/speed and one Type 219 OEM field.
+- Raw evidence stays local under `runs/realhw/phase3/` (`p3-*`). Not exercised
+  on the laptop: the `chain=skip` recovery drill and `vmctl reset` (VM-only);
+  other OEM firmware, other SMBIOS 2.x implementations and kernel-level
+  identifiers (disk serial, NIC MAC, GPU) remain open (Phase 4/5).
 
 ## How Secure Boot / test signing works here
 
@@ -273,10 +306,11 @@ The lab installs no global packages, launch agents or system settings on the Mac
 - Phase 1 (guest MSVC/SDK/WDK toolchain, read-only baseline capture/diff,
   `Inventory.cpp` built and tested in-guest), Phase 2 (own user-mode journaled
   registry/volume/ARP identifier layer with rollback and VM series) and Phase 3
-  (own one-shot UEFI SMBIOS probe/patch app, Windows-visible SMBIOS changes,
-  volatile revert and recovery drill) are complete in the ARM64 VM. See
-  [the roadmap](docs/roadmap.md) for the remaining ARM64 kernel driver and
-  native x64 work. The Phase 3 x64 image is only cross-built so far.
+  (own UEFI SMBIOS probe/patch app: validated in the ARM64 VM and on the real
+  HP OMEN x64 laptop, where it now patches SMBIOS on every boot and chainloads
+  Windows) are complete. See [the roadmap](docs/roadmap.md) for the remaining
+  ARM64/x64 kernel driver and the other identifier layers (disk serial, NIC
+  MAC, GPU, more registry IDs).
 - Phase 2 is complete in the ARM64 VM and passed on the dedicated x64 laptop
   (user-mode registry/volume/ARP layer, journaled and reversible; zero default
   baseline diffs after restore + reboot). On the laptop, Windows Defender

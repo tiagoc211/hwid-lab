@@ -237,21 +237,33 @@ and reset `065608Z-reset-work` are recorded in the LAB-06 summary.
 
 ### LAB-07 — Independent firmware view
 
-**Pass (QEMU/OVMF work VM, Phase 3, 2026-12-25).** Our own UEFI application
-(`lab/uefi/SmbiosUefi.c`) runs as a one-shot firmware boot application before
-Windows and reads the same firmware SMBIOS table Windows uses. Probe boot:
-`selected_source=smbios3`, `parse rc=0`, `table_before total=9 end=0x0178`
-(Types 0, 1, 3, 4, 16, 17, 19, 32, 127; inventory `system=1 board=0 chassis=1
-memoryDevice=1`). Its 376-byte raw structure table is byte-identical to
-Windows' `GetSystemFirmwareTable('RSMB')` payload (384 B with the 8-byte
-header), `mssmbios\Data\SMBiosData` is 384 B, and `inventory.exe --counts`
-reports the same counts with the end marker and no trailing bytes. No
-unresolved discrepancy: `board=0` is explained by QEMU/OVMF having no SMBIOS
-Type 2 baseboard record (`Win32_BaseBoard` fields all null, so `LAB-08` stays
-`Partial` for the absent vendor hardware). Scope is virtual firmware only; OEM
-(AMI/Dell) firmware and SMBIOS 2.x entry points were not exercised. Evidence:
-the Phase 3 series below (`runs/20261225T030720Z-phase3-series/`), manual
-evidence `runs/phase3/probe1/`.
+**Pass — QEMU/OVMF work VM and HP OMEN laptop (Phase 3, 2026-12-25).** Our own
+UEFI application (`lab/uefi/SmbiosUefi.c`) runs as a firmware boot application
+before Windows and reads the same firmware SMBIOS table Windows uses.
+
+- **VM (probe boot):** `selected_source=smbios3`, `parse rc=0`, `table_before
+  total=9 end=0x0178` (Types 0, 1, 3, 4, 16, 17, 19, 32, 127; inventory
+  `system=1 board=0 chassis=1 memoryDevice=1`). Its 376-byte raw structure table
+  is byte-identical to Windows' `GetSystemFirmwareTable('RSMB')` payload
+  (384 B with the 8-byte header), `mssmbios\Data\SMBiosData` is 384 B, and
+  `inventory.exe --counts` reports the same counts with the end marker and no
+  trailing bytes. `board=0` is explained by QEMU/OVMF having no SMBIOS Type 2
+  baseboard record (`Win32_BaseBoard` fields all null, so `LAB-08` stays
+  `Partial` for the absent vendor hardware).
+- **HP OMEN laptop (AMI BIOS F.09, SMBIOS 3.2; probe2 boot):** the firmware
+  exposes both a SMBIOS3 entry point (len `0x18`, table `0x5F1B8000`, max size
+  `0x0D95`) and a SMBIOS 2.x entry point (len `0x1F`, 51 structures); the app
+  reports `selected_source=smbios3`, `parse rc=0`, `table_before total=51
+  end=0x0D95` (51 structures, 3477 bytes; inventory `system=1 board=1
+  chassis=1 memoryDevice=2` because SMBIOS lists the empty DIMM slot). Its
+  3477-byte raw-before table is byte-identical to Windows' `RSMB` payload
+  (3485 B with header) and `mssmbios\Data\SMBiosData` is 3485 B. The first
+  probe on the laptop failed to parse (`rc=-7`, a 72-char Type 41 string and a
+  16-string record) — see the laptop section below.
+- **Scope:** QEMU/OVMF and this one HP OMEN / AMI firmware. Other OEM firmware
+  quirks, other SMBIOS 2.x implementations and live anti-cheat detection are
+  untested. Evidence: the Phase 3 VM series and `runs/realhw/phase3/`
+  (`p3-probe2-*`, `p3-patch2-*`, `p3-auto2-*`).
 
 ### LAB-08 — Absent vendor hardware
 
@@ -521,6 +533,7 @@ check only so far and has not been booted on the laptop). Push the source to
 | `lab/uefi/stage-smbios.ps1` | stage `smbios.efi` + config on the ESP, create/reuse the one-shot firmware entry (`-Mode`, `-Seed`, `-Fields`, `-Chain skip`) |
 | `lab/uefi/collect-smbios.ps1` | copy report/config/raw tables from the ESP to `C:\ProgramData\hwidlab\uefi\out\` and print them |
 | `lab/uefi/dump-windows-smbios.ps1` | write Windows' `GetSystemFirmwareTable('RSMB')` view to `...\uefi\out\windows-smbios-raw.bin` |
+| `lab/laptop/phase3-realhw.ps1` | laptop harness: `status`, `baseline`, `stage` (copy x64 image, call `stage-smbios.ps1`, verify, optional reboot), `bootorder` (`-Move first\|ours-then-bootmgr\|after-bootmgr`), `collect` (ESP outputs, Windows dump, baseline, byte compares, uploads) |
 | `experiments/phase3_series.py` | repeatable end-to-end series from `vmctl reset` |
 
 ### Execution model
@@ -538,12 +551,13 @@ check only so far and has not been booted on the laptop). Push the source to
   `\EFI\Microsoft\Boot\bootmgfw.efi` on the same device, using a device path
   built from `LoadedImage->DeviceHandle`'s device path plus a FilePath node.
   A failure writes `smbios-chainload-failed.txt` to the ESP. Boot takes
-  ~20–31 s from the firmware app to the agent (`reboot_and_wait` measured
-  20.0–20.3 s in the series, 25–31 s in earlier manual runs).
+  ~20–60 s from the firmware app to the agent (`reboot_and_wait` measured
+  20.0–20.3 s in one VM series run, 54.6–59.5 s in the final run on a loaded
+  host, 25–31 s in earlier manual runs).
 - Config (`\EFI\hwidlab\smbios-config.txt`, `key=value` per line):
   `mode=probe|patch|copy`, `seed=<text>`, optional `fields=<decimal bitmask>`
   (`1` Type 1 strings, `2` Type 1 UUID, `4` Type 3 serial, `8` Type 17
-  serial/part, `16` Type 2 serial; default `15`), optional `chain=skip`
+  serial/part, `16` Type 2 serial; default `31`), optional `chain=skip`
   (diagnostic: write the report and return to firmware without chainloading).
   `copy` re-installs an unchanged relocated table (relocation self-test).
 - Outputs on the ESP (`\EFI\hwidlab\`): `smbios-report.txt`,
@@ -566,11 +580,20 @@ check only so far and has not been booted on the laptop). Push the source to
 - Patch mode rewrites a copy of the table: Type 1 Serial Number, UUID, SKU
   Number, Family; Type 2 Serial Number (only if the firmware has a Type 2
   record); Type 3 Serial Number; Type 17 Serial Number and Part Number for
-  every memory device (index-based). It re-serialises, builds new entry
-  point(s), allocates the new table + entry points with `EfiRuntimeServicesData`
-  (`6`) via `AllocateMaxAddress` (`1`) below 4 GiB (`0xFFFE0000` here,
+  every **populated** memory device (Type 17 Size at offset `0x0C` != 0;
+  `Size == 0` empty slots are logged and counted as skipped, never indexed).
+  It re-serialises, builds new entry point(s), allocates the new table + entry
+  points with `EfiRuntimeServicesData` (`6`) via `AllocateMaxAddress` (`1`)
+  below 4 GiB (`0xFFFE0000` on the VM, `0x5F1D1000` on the laptop;
   `low4g=1 memtype=runtime`) and replaces the configuration table with
-  `InstallConfigurationTable`.
+  `InstallConfigurationTable`. On the first real-hardware run the rebuilt
+  table shrank on the laptop (3477 → 3461 B) because the existing Type 1
+  serial/SKU/family, baseboard, chassis and DIMM strings were replaced in place
+  with shorter derived ones.
+- Parser limits: up to 192 structures, 24 strings per structure and 255-byte
+  strings. They were raised from 16 strings / 64 bytes after the HP OMEN table
+  was rejected with `parse rc = -7` (Type 41 Wi-Fi adapter string of 72 chars
+  and a Type 11 record with 16 strings); see the laptop section below.
 - **Allocation gotcha:** the first attempt used `EfiLoaderData` (`2`). Windows
   reclaimed those pages before `mssmbios` read the table, so it was rejected:
   no `mssmbios\Data\SMBiosData` registry value, `GetSystemFirmwareTable('RSMB')`
@@ -588,32 +611,39 @@ check only so far and has not been booted on the laptop). Push the source to
   `chassis-serial` (12), `memory-serial:<n>` (12), `memory-part:<n>` (`HLAB-`
   + 8).
 
-Windows surfaces after a patch boot (seed `phase3-series-vm`):
+Windows surfaces after a patch boot (VM seed `phase3-series-vm`, laptop seed
+`phase3-laptop`):
 
-| SMBIOS field | Windows surface | Baseline path | Value |
-|---|---|---|---|
-| Type 1 UUID | `Win32_ComputerSystemProduct.UUID` | `computer.value.systemUuid` | `F8183664-5948-452C-A960-98402B9A18A6` |
-| Type 1 Serial | `Win32_ComputerSystemProduct.IdentifyingNumber`, `Win32_BIOS.SerialNumber` | `computer.value.identifyingNumber`, `computer.value.biosSerial` | `KDEWZ5N8DNG9` |
-| Type 1 SKU | `Win32_ComputerSystem.SystemSKUNumber` (not `Win32_ComputerSystemProduct.SKUNumber`, which stays empty) | `computer.value.systemSkuNumber` | `HLAB-ZH73EMK1` |
-| Type 1 Family | `Win32_ComputerSystem.SystemFamily` | `computer.value.systemFamily` | `HLAB-FYPP3EVA` |
-| Type 3 Serial | `Win32_SystemEnclosure.SerialNumber` | `chassis.value.serialNumber` | `GBZNJM8C4X74` |
-| Type 17 Serial | `Win32_PhysicalMemory.SerialNumber` | `memoryModules.value[0].serialNumber` | `FKHJMSX8PZ3Z` |
-| Type 17 Part Number | `Win32_PhysicalMemory.PartNumber` | `memoryModules.value[0].partNumber` | `HLAB-G42N082X` |
+| SMBIOS field | Windows surface | Baseline path | VM value | HP OMEN laptop value |
+|---|---|---|---|---|
+| Type 1 UUID | `Win32_ComputerSystemProduct.UUID` | `computer.value.systemUuid` | `F8183664-5948-452C-A960-98402B9A18A6` | `FB945E18-64D7-40AF-A263-37A4C9D3BBC8` |
+| Type 1 Serial | `Win32_ComputerSystemProduct.IdentifyingNumber`, `Win32_BIOS.SerialNumber` | `computer.value.identifyingNumber`, `computer.value.biosSerial` | `KDEWZ5N8DNG9` | `Q765HPSHC0C7` |
+| Type 1 SKU | `Win32_ComputerSystem.SystemSKUNumber` (not `Win32_ComputerSystemProduct.SKUNumber`, which stays empty on both machines) | `computer.value.systemSkuNumber` | `HLAB-ZH73EMK1` | `HLAB-H3QP5KP9` |
+| Type 1 Family | `Win32_ComputerSystem.SystemFamily` | `computer.value.systemFamily` | `HLAB-FYPP3EVA` | `HLAB-0X0CJWVC` |
+| Type 2 Serial | `Win32_BaseBoard.SerialNumber` | `baseboard.value.serialNumber` | — (no Type 2 in OVMF) | `R2WQVR7WNCHG` |
+| Type 3 Serial | `Win32_SystemEnclosure.SerialNumber` | `chassis.value.serialNumber` | `GBZNJM8C4X74` | `KK07WYV49NC6` |
+| Type 17 Serial | `Win32_PhysicalMemory.SerialNumber` | `memoryModules.value[0].serialNumber` | `FKHJMSX8PZ3Z` | `ABRF49Z4PDDQ` |
+| Type 17 Part Number | `Win32_PhysicalMemory.PartNumber` | `memoryModules.value[0].partNumber` | `HLAB-G42N082X` | `HLAB-FFA2FTQ7` |
 
-- The baseboard is absent in QEMU/OVMF, so the report says `patch_summary:
-  dimms=1 applied=7 skipped=1`; the derived `baseboard-serial`
-  (`XSH019QCNKYS`) is not written to the table and `Win32_BaseBoard` stays
-  all-null. `Win32_ComputerSystemProduct.SKUNumber` is not the SKU surface;
-  `lab/capture-baseline.ps1` was extended with `computer.value.systemSkuNumber`
-  and the `chassis` probe (`manufacturer`, `serialNumber`, `version`,
-  `smbiosAssetTag`).
-- Windows' raw view after the patch: `GetSystemFirmwareTable('RSMB')` = 8-byte
-  `RawSMBIOSData` header (`used20=0`, major 3, minor 0, length `0x1C9`) + a
-  457-byte table byte-identical to the app's `smbios-raw-after.bin` (465 bytes
-  total); `mssmbios\Data\SMBiosData` is 465 bytes.
+- QEMU/OVMF has no Type 2 baseboard record, so the VM report says
+  `patch_summary: dimms=1 applied=7 skipped=1`; the derived `baseboard-serial`
+  (`XSH019QCNKYS`) is not written and `Win32_BaseBoard` stays all-null. The
+  default `fields` mask is `0x1F` (31) so the Type 2 serial is patched by
+  default when present: the laptop report says `dimms=1 applied=8 skipped=1`
+  (the one skipped item is its empty Type 17 slot) and its baseline diff has
+  9 paths (adds `baseboard.value.serialNumber`). `Win32_ComputerSystemProduct.SKUNumber`
+  is not the SKU surface; `lab/capture-baseline.ps1` was extended with
+  `computer.value.systemSkuNumber` and the `chassis` probe (`manufacturer`,
+  `serialNumber`, `version`, `smbiosAssetTag`).
+- Windows' raw view after the VM patch: `GetSystemFirmwareTable('RSMB')` =
+  8-byte `RawSMBIOSData` header (`used20=0`, major 3, minor 0, length `0x1C9`)
+  + a 457-byte table byte-identical to the app's `smbios-raw-after.bin` (465
+  bytes total); `mssmbios\Data\SMBiosData` is 465 bytes. On the laptop:
+  3469 bytes total (`0xD85` payload == `raw-after`), `SMBiosData` 3469 bytes.
 - The change is volatile: the original table lives in firmware memory and a
-  normal reboot restores it (`GetSystemFirmwareTable` 384 bytes, `SMBiosData`
-  384 bytes, baseline diff zero). No journal is needed; `vmctl reset` discards
+  normal reboot restores it (VM: `GetSystemFirmwareTable` 384 bytes,
+  `SMBiosData` 384 bytes, baseline diff zero; laptop: raw 3485 bytes, payload
+  3477, baseline diff zero). No journal is needed; `vmctl reset` discards
   anything staged.
 - Recovery: if the app returns without chainloading (or the chainload fails),
   the firmware idles with the guest agent unreachable. The one-shot
@@ -621,7 +651,9 @@ Windows surfaces after a patch boot (seed `phase3-series-vm`):
   followed by `./vmctl start --vm work --timeout 300` boots Windows directly
   without a reset. If Windows itself fails to boot (e.g. repeated hard kills
   trigger WinRE), `./vmctl reset` is the recovery; the ESP/BCD/NVRAM are then
-  re-cloned from base.
+  re-cloned from base. On the laptop `{bootmgr}` stays in the firmware
+  `displayorder` right after our entry as the fallback (F9 boot menu also
+  lists Windows Boot Manager).
 
 ### Repeatable full series (recommended evidence run)
 
@@ -646,9 +678,117 @@ entries; ESP `\EFI\hwidlab` missing; `C:\ProgramData\hwidlab\uefi` gone).
 `artifacts/{probe,patch,revert,drill}/` report/raw/config files live in the
 series run directory; child runs are listed in `meta.json`.
 
-Green series: `runs/20261225T030720Z-phase3-series/` (`summary.txt`,
-`meta.json`). Manual evidence used while developing the app is kept in
+Green series (VM, final source, default mask `0x1F`):
+`runs/20261225T050123Z-phase3-series/` (`summary.txt`, `meta.json`,
+`baselines/`, `artifacts/{probe,patch,revert,drill}/`; exit 0, verdict OK,
+1110.8 s; ARM64 `smbios.efi` 30720 B, x64 26624 B; probe report `fields=0x1F`,
+patch `applied=7 skipped=1`, 8-path diff; probe/patch/revert `reboot_and_wait`
+59.3 / 59.5 / 54.6 s on a loaded host). Earlier green runs
+`runs/20261225T030720Z-phase3-series` and `041543Z-phase3-series` predate the
+default-mask change. Manual evidence used while developing the app is kept in
 `runs/phase3/` (`probe1/`, `patch2/`, `chainskip/`, raw dumps).
+
+### Real-hardware validation — dedicated x64 laptop (HP OMEN 15-dc0xxx, AMI BIOS F.09, 2026-12-25)
+
+The laptop (Windows 11 Home 26200.9457 x64, i7-8750H, 16 GB in one populated
+DIMM of a 2-slot SMBIOS table, 256 GB NVMe + 1 TB HDD, Secure Boot initially
+on, BitLocker off) has no `git` binary and no `vmctl`; the only remote channel
+is its T3 Code thread. With the user's explicit approval the user disabled
+Secure Boot in the HP BIOS (reversible) and I enabled test signing from Windows
+(`bcdedit /set testsigning on`, after `Confirm-SecureBootUEFI` reported
+`False`); BitLocker C: reported `FullyDecrypted`. The Phase 3 sources were
+delivered to `C:\hwid-lab` over a temporary LAN relay on the Mac
+(`http://192.168.1.71:8765`, GET files / POST `/upload/<name>` with
+`X-Hwid-Token`) and SHA-256 verified. `lab/laptop/phase3-realhw.ps1` runs the
+steps locally (`status`, `baseline`, `stage`, `bootorder`, `collect`) and
+prints only derived booleans/sizes/tokens; raw artifacts upload to
+`runs/realhw/phase3/` (gitignored) for local diffing. No raw identifiers were
+printed in prompts or reports.
+
+1. **Build:** `lab/uefi/build-smbios.ps1 -Arch x64` → `smbios-x64.efi` 26624 B
+   (`/GS- /W4 /WX /Zl`, `/SUBSYSTEM:EFI_APPLICATION`, no EDK2/CRT). The VM
+   series builds the same source for ARM64 (30720 B).
+2. **Probe boot 1 — parser finding:** the app ran, wrote its report and
+   chainloaded Windows, but `parse rc = 18446744073709551609` (= `-7`, string
+   longer than 64). The HP table's 51 structures include a 72-char Type 41
+   string (`Intel Dual Band Wireless-AC 9560 802.11 AC 2x2 WiFi + BT 5 Combo
+   Adapter`) and a Type 11 record with 16 strings. Fix: `STR_MAX` 64 → 255,
+   `MAX_STRS` 16 → 24. Also, Type 17 indexing now counts only populated
+   devices (`Size != 0`): the table has two Type 17 slots, one empty
+   (`Size == 0`) and one 16 GB Micron DIMM (the only one `Win32_PhysicalMemory`
+   lists).
+3. **Probe boot 2:** `parse rc=0`, 51 structures, `raw-before` 3477 B ==
+   Windows payload; probe-only, so no table was rebuilt. `report_on_esp=True`,
+   `chainload_failed_marker=False`, baseline diff vs before = none.
+4. **Patch boot 1 — two findings:** (a) the default `fields` mask was 15 and
+   did not include the Type 2 baseboard bit (16) → `applied=7`; default is now
+   `0x1F` (31). (b) The laptop battery ran flat during that boot, so Windows
+   never started in it; the first collect after charging (a normal boot) still
+   showed the original 3477-byte table even though the app had installed the
+   rebuilt 3463-byte table (`install ... rc=0`). Lesson: keep the charger
+   connected during staged boots.
+5. **Patch boot 2 (`patch2`, seed `phase3-laptop`, `fields=0x1F`):** report
+   `dimms=1 applied=8 skipped=1` (Type 1 serial/UUID/SKU/family, Type 2
+   baseboard serial, Type 3 chassis serial, populated Type 17 serial+part;
+   empty Type 17 slot skipped), rebuilt 3477 → 3461 B (`0xD85`) at
+   `0x5F1D1000` (`low4g=1 memtype=runtime`), `install SMBIOS3_TABLE_GUID` and
+   `install SMBIOS_TABLE_GUID` both rc 0 (SMBIOS3 EPS `0x5F1D3F80`, SMBIOS2 EPS
+   `0x5F1D3FC0`, `nstruct=51`), `result=OK (patched table installed)`, Windows
+   chained. Windows `GetSystemFirmwareTable('RSMB')` = 3469 B: header
+   `00 03 02 00` + a 3461-byte payload **byte-identical to `raw-after`**;
+   `mssmbios\Data\SMBiosData` 3469 B. Baseline diff vs before = exactly 9
+   paths, all equal to the seed-derived values: `computer.value.systemUuid`,
+   `computer.value.identifyingNumber`, `computer.value.biosSerial`,
+   `computer.value.systemSkuNumber`, `computer.value.systemFamily`,
+   `baseboard.value.serialNumber`, `chassis.value.serialNumber`,
+   `memoryModules.value[0].serialNumber`, `memoryModules.value[0].partNumber`
+   (values in the table above). `Win32_ComputerSystemProduct.SKUNumber` stays
+   empty.
+6. **Normal-reboot revert:** stale ESP outputs cleared; plain reboot
+   (`bootsequence` already consumed, so the app did not run). Windows raw
+   3485 B (`used20=0`, major 3, minor 2, length 3477), `mssmbios` 3485 B,
+   baseline diff vs before = none. The 3477-byte payload differs from the
+   probe2 dump in only 4 bytes (Type 4 CPU voltage/speed at offsets `0x869`,
+   `0x86e`, `0x86f` and a Type 219 OEM field at `0xd1a`) — per-boot dynamic
+   firmware values, not identifiers.
+7. **Auto-every-boot:** `{fwbootmgr}` displayorder was set to `HWID Lab UEFI
+   SMBIOS` first, `{bootmgr}` second, then the two HP firmware entries (4
+   entries total). (A first helper version parsed only GUID-shaped tokens and
+   dropped `{bootmgr}` from the list; Windows Boot Manager re-added itself on
+   the next boot, the parser now accepts `{bootmgr}`, and
+   `-Move ours-then-bootmgr` sets the order above.) After a plain reboot
+   (`auto1`) the app ran automatically in patch mode: report OK,
+   `applied=8 skipped=1`, rebuilt 3461 B, both EPS rc 0, Windows payload ==
+   `raw-after` (3469 B total, `mssmbios` 3469 B), baseline diff = the same 9
+   derived paths as `patch2`. A second reboot (`auto2`) repeated identically
+   (`auto1` == `auto2` == `patch2` baselines; `raw-after` identical).
+   `status`: `secureBoot=False`, `testsigning=Yes`, `bitlocker=FullyDecrypted`,
+   `fw_hwid_entries=1`, `bootsequence_present=False`, `hwid_uefi_staged=True`.
+
+**State left on the laptop after Phase 3:** Secure Boot disabled in BIOS (done
+by the user), test signing on, firmware boot order = `HWID Lab UEFI SMBIOS`
+(`\EFI\hwidlab\smbios.efi`, config `mode=patch`, `seed=phase3-laptop`) first,
+Windows Boot Manager second, two HP entries after; the ESP `\EFI\hwidlab` holds
+`smbios.efi` + `smbios-config.txt` plus the report/raw files of the latest
+boot. Every laptop boot now patches SMBIOS (9 baseline paths, values in the
+table above) before chainloading Windows. The real firmware is untouched: a
+boot that skips the app (e.g. `-Move after-bootmgr` below) shows the original
+table again.
+
+**To stop/revert on the laptop:** from Windows run
+`powershell -ExecutionPolicy Bypass -File C:\hwid-lab\lab\laptop\phase3-realhw.ps1 -Step bootorder -Move after-bootmgr`
+(moves our entry right after Windows Boot Manager so the next boot is plain
+Windows with the original firmware SMBIOS), or delete the `HWID Lab UEFI SMBIOS`
+entry shown by `bcdedit /enum firmware` (`bcdedit /delete {id}`) and remove
+`\EFI\hwidlab` from the ESP; re-enable Secure Boot in BIOS / clear testsigning
+if desired. Nothing in BIOS flash was written.
+
+**Not exercised on the laptop:** `chain=skip` recovery drill (VM-only; the
+manual power-cycle path was already used after the battery died),
+`vmctl reset` reset check (VM-only), and kernel-level identifiers (disk serial,
+NIC MAC, GPU) which are Phase 4/5 work. Raw evidence:
+`runs/realhw/phase3/p3-before-baseline-before.json`, `p3-probe2-*`,
+`p3-patch2-*`, `p3-revert-*`, `p3-auto1-*`, `p3-auto2-*`.
 
 ### Manual commands
 
@@ -687,14 +827,19 @@ initial shutdown wait.
 
 ### Scope and limits
 
-- QEMU/OVMF only (`virt` firmware): table layout, Type 2 absence, SMBIOS3-only
-  entry point and the `0xFFFE0000` allocation are virtual-firmware behaviour.
-  OEM/AMI/Dell firmware quirks, real DIMM SPD data and live anti-cheat /
-  service detection are untested. The x64 image cross-builds cleanly but has
-  not been booted on the laptop; that belongs to Phase 5 (`LAB-13/14`).
+- QEMU/OVMF (`virt` firmware) and the HP OMEN 15-dc0xxx (AMI BIOS F.09)
+  are covered. The VM's table layout, Type 2 absence, SMBIOS3-only entry point
+  and `0xFFFE0000` allocation are virtual-firmware behaviour; the HP table
+  (51 structures, 3477 B, Type 2 present, mixed SMBIOS3 3.2 + SMBIOS 2.x entry
+  points, empty DIMM slot, 72-char strings, per-boot dynamic Type 4/219 fields)
+  exercised the real-firmware paths and drove the parser/patch fixes above.
+  Other OEM firmware (Dell/Lenovo/other AMI versions), other SMBIOS 2.x
+  implementations and live anti-cheat / service detection are untested. The
+  `chain=skip` recovery drill was not run on the laptop (see above).
 - The app patches SMBIOS only; ACPI tables, DMI/SMBIOS consumers that cache
   values earlier than `mssmbios`, and Windows activation/TPM measurements are
-  out of scope here.
+  out of scope here. Disk serials, NIC MAC, GPU and other kernel-level
+  identifiers are Phase 4/5 work.
 
 ## Quick smoke suite (≈2 min)
 
