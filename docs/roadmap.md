@@ -3,24 +3,26 @@
 This document is the working plan for building our own Windows HWID spoofer with
 an autonomous agent loop. It adapts the read-only engineering roadmap supplied
 at project start (SMBIOS inventory, driver reliability, crash analysis) to the
-actual lab: UTM 5.0.9 QEMU/HVF, Windows 11 ARM64, one working clone rebuilt from
-a pristine base.
+two lab environments. The ARM64 VM runs under UTM 5.0.9 QEMU/HVF on the Mac.
+The user linked a dedicated Windows 11 x64 laptop to the project thread
+through T3 Code for physical hardware coverage.
 
 ## Ground rules
 
 - Own code only; no prebuilt binaries or third-party spoofers/cleaners.
-- All testing inside disposable VMs; no real accounts or anti-cheat live tests.
-- Every experiment starts from `./vmctl reset` and leaves evidence under `runs/`
-  plus a row update in `lab/TestMatrix.csv`.
-- A VM proves code paths on QEMU virtual hardware only. Real-hardware claims
-  need native hardware evidence (`LAB-13`/`LAB-14`).
+- Use the work VM by default. The dedicated laptop is the only physical
+  target. Real service accounts and live anti-cheat tests remain out of scope.
+- Start VM experiments with `./vmctl reset`. The laptop is persistent and
+  outside the VM reset workflow.
+- Keep evidence under `runs/` and label results by target in `lab/TestMatrix.csv`.
+  Limit conclusions to the hardware and configuration actually tested.
 
 ## Environment ranking (for this Mac: M5, 16 GiB, 53 GiB free at start)
 
 | Rank | Environment | Speed | Use |
 |---|---|---|---|
 | 1 | UTM Windows 11 ARM64 (QEMU/HVF, vTPM, secure firmware) | Fast | Daily loop: user-mode, registry/volume, UEFI, ARM64 drivers |
-| 2 | Used x64 mini-PC (or spare SSD) | Fast, native | Real x64 kernel driver validation and real-hardware evidence |
+| 2 | Dedicated Windows 11 x64 laptop linked through T3 Code | Native | Physical hardware coverage and native user-mode testing |
 | 3 | Cloud x64 Windows VM with snapshots | Fast, paid | Occasional x64 regression testing |
 | 4 | UTM x86_64 emulation (TCG) | Slow | One-off x64 smoke tests only, not a kernel dev loop |
 
@@ -89,7 +91,22 @@ complete before/after identifier snapshot.
   resets (repeat capture identical; after reset identical except new clone
   UUID); matrix rows updated with evidence.
 
-### Phase 2 — User-mode / registry / volume identifiers (DONE, 2026-12-24)
+### Phase 2 — User-mode / registry / volume identifiers (ARM64 VM + x64 laptop complete, 2026-12-24/25)
+
+**Dedicated x64 laptop — complete (user-mode).** Windows 11 Home 26200.9457
+x64, Secure Boot on, testsigning off, VBS 0, BitLocker off, TPM ready,
+Defender on. x64 `HwidCtl` built with MSVC (`PASS: 46 checks`), and
+`lab/laptop/phase2-realhw.ps1` passed the ARP-only cycle, injected-failure
+rollback, the registry+volume two-reboot cycle, and the full all-layers cycle
+(apply 5 journal records → reboot → 5 identity paths changed → restore 5
+records → reboot → zero default baseline diffs). Windows reassigns
+`network.value[*].ifIndex` at boot on physical hardware, so it is now treated
+as volatile like the ARP cache. Defender flagged the unsigned exe as
+`Behavior:Win32/Persistence.A!ml` after restore; with user approval the lab
+folder was excluded and the binary rebuilt to finish the status check.
+Evidence stays local under `runs/realhw/` (gitignored); see
+[`docs/test-plan.md`](test-plan.md#real-hardware-validation--dedicated-x64-laptop-2026-12-2425).
+The results below describe the ARM64 VM, which remains the default loop.
 
 Goal: reversible, self-documenting identifier changes for everything reachable
 without kernel or firmware, verified through the read-only baseline capture.
@@ -184,8 +201,8 @@ without kernel or firmware, verified through the read-only baseline capture.
 
 ### Phase 5 — Native x64 target
 
-- Acquire an x64 target (used mini-PC with spare SSD recommended; or pay-per-use
-  cloud x64 VM with snapshots).
+- The dedicated laptop is available. The [native regression cases](test-plan.md#lab-13--lab-14--native-x64-regression)
+  remain pending independently of the Phase 2 laptop results.
 - Port driver/EFI to x64; run `LAB-13`/`LAB-14` on representative hardware.
 - Only native-hardware evidence can support real-hardware claims.
 - **Exit:** same test set passes on x64 target with OS build, firmware, devices

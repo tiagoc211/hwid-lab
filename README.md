@@ -1,9 +1,10 @@
 # hwid-lab
 
-A disposable Windows VM lab for building and testing **our own** HWID spoofer
-from scratch on an Apple Silicon Mac. One agent (or human) drives everything
-through a single CLI, `vmctl`, which wraps UTM 5's `utmctl`. Every experiment
-starts from a pristine clone and ends by throwing the clone away.
+This Windows lab has two test environments. The default is a disposable
+Windows 11 ARM64 VM on an Apple Silicon Mac, managed through `vmctl`.
+For real-hardware testing, the user linked a dedicated Windows 11 x64 laptop
+to the project thread through T3 Code. The laptop retains its state across
+sessions. `vmctl reset` affects only the work VM.
 
 - **Agent operating manual:** [`AGENTS.md`](AGENTS.md) — read this first.
 - **Roadmap & architecture constraints:** [`docs/roadmap.md`](docs/roadmap.md)
@@ -38,10 +39,10 @@ starts from a pristine clone and ends by throwing the clone away.
 | Base (golden) | `HWID Lab Base` | pristine clone of the source with the guest toolchain, normally stopped |
 | Work (disposable) | `HWID Lab Work` | deleted & re-cloned from base by `vmctl reset` |
 
-Everything installs into the repo-local `.conda` env or inside the VMs. Nothing
-is installed globally on the Mac. Deleting `.conda/` removes all Python tooling.
+The Mac uses the repo-local `.conda` environment. Deleting `.conda/` removes
+the lab's Python tools. The guest toolchain stays inside the VMs.
 
-## Quick start
+## VM quick start
 
 ```sh
 cd ~/dev/hwid-lab
@@ -87,10 +88,10 @@ MachineGuid/HW profile GUID/SQM telemetry MachineId, volumes and disk
 serials/GUIDs, NTFS VBR boot-sector serial, NIC MAC/IP, ARP cache, GPU, CPU,
 memory, TPM, monitors, USB) in `runs/<run>/baseline.json` and
 `runs/last-baseline.json`. `./vmctl diff-baseline BEFORE AFTER [--include-volatile]`
-lists changed/added/removed dotted paths. `utc`, `os.value.lastBootUTC` and the
-`arp` neighbor cache are ignored unless `--include-volatile`. The SMBIOS Type 1
-System UUID equals the UTM VM UUID, so it is stable within a clone but changes
-on every `vmctl reset` (expected).
+lists changed/added/removed dotted paths. `utc`, `os.value.lastBootUTC`, the
+`arp` neighbor cache and `network.value[*].ifIndex` are ignored unless
+`--include-volatile`. The SMBIOS Type 1 System UUID equals the UTM VM UUID, so
+it is stable within a clone but changes on every `vmctl reset` (expected).
 
 ## Phase 2 — user-mode identifier layer
 
@@ -142,6 +143,24 @@ reset without restore → only new clone System UUID differs) with:
 See `docs/test-plan.md` for the detailed procedure and `lab/TestMatrix.csv`
 rows `LAB-16..LAB-20` for recorded evidence.
 
+### Real x64 laptop validation
+
+The dedicated laptop (Windows 11 Home 26200.9457 x64, Secure Boot on, BitLocker
+off, Defender on) ran the Phase 2 cycles with `lab/laptop/phase2-realhw.ps1`:
+x64 `HwidCtl` build (46 checks PASS), ARP-only auto-restore, injected-failure
+rollback, a registry+volume two-reboot cycle, and the full all-layers cycle
+(apply 5 journal records → reboot → 5 identity paths changed → restore 5
+records → reboot → zero default baseline diffs; status matches clean except
+volatile `arp.interfaceIndex`). Windows reassigns adapter `ifIndex` across
+boots on physical hardware, so `network.value[*].ifIndex` is now volatile in
+baseline diffs. Defender detected the unsigned x64 exe as
+`Behavior:Win32/Persistence.A!ml` after restore; the user-approved exclusion
+for `C:\ProgramData\hwidlab` and a rebuild let the final status check pass.
+Raw evidence is kept locally under `runs/realhw/` (gitignored). See
+[`docs/test-plan.md`](docs/test-plan.md#real-hardware-validation--dedicated-x64-laptop-2026-12-2425)
+and `lab/laptop/`. This is native user-mode coverage only; firmware/kernel
+(LAB-07, LAB-09..12) and full native regression (LAB-13/14) remain open.
+
 ## How Secure Boot / test signing works here
 
 UTM's QEMU backend has no separate Secure Boot toggle. From UTM's source, it
@@ -178,14 +197,16 @@ free space until the clone boots and writes.
 - `vmctl reset` refuses to clone when host free space is below `min_free_gib`
   (8 GiB in `config/lab.yaml`).
 
-## Removing the lab completely
+## Removing the Mac and VM setup
+
+These steps leave the laptop and its T3 Code setup in place.
 
 1. In UTM (or with care): delete `HWID Lab Work` and `HWID Lab Base`; leave
    `EyeLine Windows 11 QA` untouched.
 2. `rm -rf ~/dev/hwid-lab` (removes repo, `.conda`, `runs/`).
 3. Delete the private GitHub repo `tiagoc211/hwid-lab` if desired.
 
-No global packages, launch agents, or system settings are installed.
+The lab installs no global packages, launch agents or system settings on the Mac.
 
 ## Scope and honest limits
 
@@ -200,10 +221,12 @@ No global packages, launch agents, or system settings are installed.
 - Phase 1 (guest MSVC/SDK/WDK toolchain, read-only baseline capture/diff,
   `Inventory.cpp` built and tested in-guest) and Phase 2 (own user-mode
   journaled registry/volume/ARP identifier layer with rollback and VM series)
-  are complete; see `lab/TestMatrix.csv` and `docs/roadmap.md`. Next: Phase 3
-  UEFI/SMBIOS app, then Phase 4 ARM64 test-signed kernel driver. x64 kernel
-  testing still needs an x64 target.
-- The Phase 2 layer is user-mode and VM-tested only: it does not modify
-  SMBIOS/firmware tables, kernel structures or hardware; BitLocker/volume and
-  ARP behaviors are specific to this VM image; anti-cheat detection and real
-  hardware are out of scope for a VM.
+  are complete in the ARM64 VM. See [the roadmap](docs/roadmap.md) for the
+  remaining firmware, driver and native x64 work.
+- Phase 2 is complete in the ARM64 VM and passed on the dedicated x64 laptop
+  (user-mode registry/volume/ARP layer, journaled and reversible; zero default
+  baseline diffs after restore + reboot). On the laptop, Windows Defender
+  flagged the unsigned x64 tool as `Behavior:Win32/Persistence.A!ml` after
+  restore; a user-approved exclusion for `C:\ProgramData\hwidlab` let the
+  final checks finish. Raw laptop evidence stays local in `runs/realhw/`.
+  Live anti-cheat testing is outside the scope of both targets.

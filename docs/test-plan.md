@@ -5,25 +5,36 @@ Procedure,Expected,Result,Run UTC,Target label,OS build and revision,
 Architecture,Firmware and devices,Security state,Tool build,Actual,Evidence
 path,Notes`). Keep the header. Update only result columns.
 
+## Test environments
+
+The default target is `HWID Lab Work` (Windows 11 ARM64). The dedicated
+Windows 11 x64 laptop linked through T3 Code provides physical hardware
+coverage. Only the work VM is disposable. The `vmctl` procedures below apply
+to the VM, including all reset and crash recovery steps.
+
+Label laptop evidence `Dedicated x64 laptop` and record its actual OS build,
+firmware, devices, security state and tool version. Keep raw identifiers out
+of the matrix. Preserve the ARM64 results when recording laptop observations.
+
 ## Grading
 
 | Result | Meaning |
 |---|---|
-| `Pass` | Expected outcome observed, repeatable in the VM; evidence linked. |
-| `Partial` | Works only for QEMU virtual hardware/VM paths; cannot be concluded for real hardware. |
+| `Pass` | Expected outcome is repeatable on the named target and supported by linked evidence. |
+| `Partial` | Evidence covers only part of the case, such as virtual devices where physical coverage is required. |
 | `Fail` | Observed behavior contradicts expected, or bug check / hang / data lost. |
 | `Blocked` | Cannot run yet (missing toolchain, driver, dump, x64 target…). |
 | `Not run` | Planned, untouched. |
 
-Every row that is run gets: `Run UTC` (from `runs/<stamp>` name or `meta.json`),
-target label (`HWID Lab Work` or base/source as applicable), OS build and
+For VM runs, record `Run UTC` (from `runs/<stamp>` name or `meta.json`),
+target label (`HWID Lab Work`), OS build and
 revision (from `runs/last-health.json`: `os.build` + `os.revision`),
 `Architecture` (`ARM64`), `Firmware and devices` (QEMU virt / OVMF-ish secure
 EDK2 / vTPM / NVMe / virtio-net), `Security state` (SecureBoot false/true,
 testsigning, VBS 0), `Tool build` (commit + script name), `Actual`, and
 `Evidence path` (`runs/<stamp>-<label>/`).
 
-## Evidence checklist for any run
+## Evidence checklist for VM runs
 
 1. `./vmctl health` JSON (build/rev, arch, secureBoot, VBS, dumpMode, counts) —
    saved automatically to `runs/last-health.json` and per-run `health.json`.
@@ -42,7 +53,11 @@ testsigning, VBS 0), `Tool build` (commit + script name), `Actual`, and
 - `utc` and `os.value.lastBootUTC` — wall clock / boot time;
 - everything under `arp` — the IPv4 neighbor cache is runtime state (entries age
   between Reachable/Stale, gateways appear/drop out). Use `--include-volatile`
-  when deliberately testing ARP entries.
+  when deliberately testing ARP entries;
+- `network.value[*].ifIndex` — Windows reassigns interface indices at boot
+  (observed on the real laptop: Wi-Fi 4→7, Ethernet 7→10, Bluetooth 11→17
+  while adapter name, GUID, MAC, IPv4 and status stayed identical). Use
+  `--include-volatile` to see it.
 
 Phase 2 identifier probes (`registry.telemetryMachineId` and
 `volumeBootSectors.value[*].serial64`) are part of the default diff, as are the
@@ -56,7 +71,7 @@ previous clone; every other identifier path must match.
 
 ## Running the cases
 
-Reset before each series unless the case says otherwise:
+Reset the work VM before each VM series unless the case says otherwise.
 
 ```sh
 cd ~/dev/hwid-lab
@@ -264,9 +279,11 @@ Guest `dumpMode=3` already set.
 
 ### LAB-13 / LAB-14 — Native x64 regression
 
-Blocked until an x64 target exists (mini-PC or cloud VM). Record exact
-firmware, OS revision, device and driver for every row. (The guest toolchain
-already includes x64 build tools, but the VM cannot load x64 kernel drivers.)
+The dedicated laptop is available. `LAB-13` requires the full native case set,
+including the independent firmware check in `LAB-07`, which is still blocked.
+`LAB-14` requires a repeatable native baseline and a Windows servicing cycle.
+The Phase 2 x64 laptop validation (user-mode only, below) does not satisfy
+either case.
 
 ### LAB-15 — Rollback
 
@@ -389,6 +406,91 @@ asserts only `computer.value.systemUuid` differs and the journal/exe are gone.
 `summary.txt` and `meta.json` record every step, child run dir and verdict.
 Note: a fresh `vmctl reset` clone has no `hwidctl.exe` or journal; push and
 build `HwidCtl.cpp` again after each reset.
+
+### Real-hardware validation — dedicated x64 laptop (2026-12-24/25)
+
+The user linked a dedicated Windows 11 x64 laptop through T3 Code.
+`lab/laptop/phase2-realhw.ps1` wraps `HwidCtl.exe` and the read-only
+`lab/capture-baseline.ps1` capture, writing local run directories
+`C:\hwid-lab\runs\realhw\<stamp>-<label>\`; artifacts were transferred to the
+Mac and are kept locally under `runs/realhw/` (gitignored; raw identifiers are
+never committed). Laptop setup scripts: `lab/laptop/provision-laptop.ps1`,
+`lab/laptop/install-autostart.ps1` (elevated `HwidLab-T3Code` logon task so
+T3 Code returns after each reboot) and `lab/build-hwidctl.ps1 -Arch x64`.
+
+Observed environment (`runs/realhw/baseline-clean.json`,
+`runs/realhw/preflight.json`): HP OMEN by HP Laptop 15-dc0xxx, AMI BIOS F.09
+(2019-06-11), i7-8750H, 16 GB RAM, NVIDIA GTX 1060 (32.0.15.8180), 256 GB
+Samsung NVMe (C:) + 1 TB HGST HDD (D:) + recovery (E:), Intel Wi-Fi AC 9560
+(192.168.1.87, gateway 192.168.1.254), Realtek Ethernet and Bluetooth PAN
+(disconnected), TPM 2.0 ready, 1 monitor (AUO 23ED), 3 NTFS volumes.
+Windows 11 Home 26200.9457 (25H2) x64; Secure Boot enabled; testsigning off;
+VBS 0; BitLocker C: Off/FullyDecrypted; hypervisor not present; Defender
+real-time protection on. All 18 baseline probes observed, none unknown. x64
+`HwidCtl` build: 328192 bytes, `PASS: 46 checks`, `HwidCtl 1.0.0`.
+
+Cycles (seeded runs; derived values are not reproduced here):
+
+1. **ARP-only** (`realhw-arp-1`, `20261224T194302Z-arp-auto`): apply added a
+   static `Permanent` gateway neighbor on the active interface (real MAC →
+   spoofed locally administered MAC); default baseline diff 0 (volatile diff
+   only the ARP entry). After a local wait the harness auto-restored: 1 record
+   undone, journal removed, gateway ARP re-resolved to the real MAC, gateway
+   ping True. Zero default diffs before/applied/restored.
+2. **Injected-failure rollback** (`realhw-fail4`, `HwidCtl apply` with
+   `HWIDCTL_FAIL_AFTER=4`; `20261224T194515Z-failinject`,
+   `20261224T194545Z-failinject`): inner exit code 1, "injected failure after
+   step 4", "rollback complete; journal removed", harness step ok. Default
+   diff after rollback 0; status identical to clean.
+3. **Registry + volume, no ARP** (`realhw-noarp-1`): apply wrote 3 registry
+   values + C: VBR serial (journal 4 records); second apply exited 3 ("journal
+   already exists"). Pre-reboot default diff 4 paths
+   (`registry.value.hardwareProfileGuid`, `registry.value.machineGuid`,
+   `registry.value.telemetryMachineId`,
+   `volumeBootSectors.value[0].serial64`). Reboot 1: journal + 4 records
+   persisted, mounted serial refreshed to the VBR low 32 bits, registry
+   persisted, default diff 5 paths (adds `volumes.value[0].serialNumber`).
+   Restore: "restore ok: 4 record(s) undone; journal removed"; pre-reboot-2
+   default diff only `volumes.value[0].serialNumber` (cached). Reboot 2:
+   default diff vs clean 0 (volatile only `utc`, `os.value.lastBootUTC`, the
+   ARP cache and 3 `network.value[*].ifIndex`); status equals clean except
+   volatile `arp.interfaceIndex` (4→7); journal absent; gateway ping True.
+4. **Full layers: ARP + registry + volume** (`realhw-full-1`): apply wrote 5
+   journal records including the static ARP spoof, captured the pre-reboot
+   baseline and scheduled reboot 3 itself (15 s). Pre-reboot default diff 4
+   paths (3 registry + `volumeBootSectors...serial64`; ARP is volatile).
+   Reboot 3: journal 5 records/seed persisted, mounted serial matched the VBR
+   low bits, default diff vs clean exactly the 5 identity paths; the static
+   ARP entry was cleared by the reboot (real gateway MAC back, ARP static
+   False). Restore: `restore ok: 5 record(s) undone; journal removed` (the
+   already-cleared static ARP entry was handled); baseline after restore
+   differed from clean only by the cached mounted serial. Reboot 4: final
+   baseline vs clean default diff 0 (volatile only `utc`,
+   `os.value.lastBootUTC`, ARP cache, 3 `network.value[*].ifIndex`); final
+   status matches clean except volatile `arp.interfaceIndex`; journal absent;
+   gateway ping True.
+
+`LAB-20` (reset without restore) is VM-only: the laptop is persistent and has
+no `vmctl reset`; full restoration was verified through the journal instead.
+
+**Windows Defender finding:** the unsigned x64 `hwidctl.exe` was detected by
+Defender's behavior heuristic after the full-cycle restore (events 1116/1117,
+threat `Behavior:Win32/Persistence.A!ml`, severity Severe, threat ID
+2147737394; detection 2026-12-25T00:26:59Z, remediation 00:27:14Z on
+`C:\ProgramData\hwidlab\hwidctl.exe`). The next status step could not launch
+`hwidctl.exe` (rc 2); registry, volume and ARP state had already been restored
+and the journal removed. With user approval, `C:\ProgramData\hwidlab` was
+added to Defender exclusions (`Add-MpPreference -ExclusionPath`), the binary
+was rebuilt from source (`PASS: 46 checks`, 328192 bytes), and the status
+retry passed; Defender recorded no further detection. Real deployment must
+expect AV/anti-cheat reaction to an unsigned binary that writes
+persistence-like registry values and the VBR.
+
+Evidence (local, gitignored): `runs/realhw/` — `preflight.json`,
+`baseline-clean.json`, `status-clean.json`, `arp-*`, `failinject-*`,
+`noarp-*`, `full-*`, `status-full-*`, `build-hwidctl-x64.log`,
+`rebuild-hwidctl-x64.log`, transcripts and step results. Matrix: second rows
+for `LAB-16`..`LAB-19` with target `Dedicated x64 laptop`.
 
 ## Quick smoke suite (≈2 min)
 

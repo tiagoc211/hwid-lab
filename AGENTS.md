@@ -2,22 +2,25 @@
 
 You are working in `/Users/kas/dev/hwid-lab` (repo root; `$LAB`). Read this file
 before doing anything. It is written for an autonomous coding agent (T3Code /
-OpenCode) that develops and tests the lab **without a human in the loop**.
+OpenCode) that runs the VM workflow autonomously. The dedicated laptop may
+require the user to sign in after a reboot.
 
 ## 1. Mission and scope
 
 - Build **our own** Windows HWID spoofer from scratch (C/C++/PowerShell/UEFI as
   appropriate). Do **not** download, copy or run prebuilt binaries, closed-source
   tools, or third-party "cleaner"/spoofer scripts.
-- All experiments run in **disposable VMs controlled only through `./vmctl`**.
-  Never change the macOS host outside `$LAB`, never use the host's real hardware
-  identifiers as test data, never log into real accounts (games, anti-cheat,
-  Microsoft, Steam, etc.) inside the guest.
-- **ARM64 first**: the fast UTM VM is Windows 11 ARM64. It supports user-mode
-  code, PowerShell/C#, UEFI experiments and ARM64 drivers. x64 kernel testing
-  needs an x64 target (cloud VM / mini-PC / later) and is out of scope until the
-  roadmap says otherwise.
-- **Never** run scripts in the source VM. Only `HWID Lab Work` is a test bed.
+- **Default target — Windows 11 ARM64 VM.** Run VM experiments only in
+  `HWID Lab Work` and control the VM only through `./vmctl`. Never run scripts
+  in the source VM or the golden base.
+- **Physical target — dedicated Windows 11 x64 laptop.** The user linked this
+  laptop to the project thread through T3 Code for real-hardware testing.
+  This is the only physical test machine in scope. Its state persists across
+  sessions. VM clone, reset and recovery instructions do not apply to it.
+  Native x64 kernel testing remains outside the current phase.
+- Never change the macOS host outside `$LAB` or use its hardware identifiers as
+  test data. Keep real service accounts and live anti-cheat tests out of both
+  environments. Keep raw laptop identifiers out of Git and shared reports.
 
 ## 2. Hard safety rules (never violate)
 
@@ -29,7 +32,7 @@ OpenCode) that develops and tests the lab **without a human in the loop**.
    polluted, recreate it with `./vmctl clone-base --force --stop-source-briefly`
    (this briefly stops/restarts the source VM; only do it when truly needed and
    say so in your report).
-3. **Only `HWID Lab Work` may be destroyed/modified.** `vmctl reset` deletes and
+3. **Only `HWID Lab Work` is disposable.** `vmctl reset` deletes and
    rebuilds it from the base; that is the normal way to roll back.
 4. **All host commands stay inside `$LAB`** (plus `/tmp` scratch). Do not install
    global packages (`brew`, system pip, base conda, `/Applications`). Use the
@@ -181,7 +184,7 @@ in memory, so editing `TPMDevice` on disk is unreliable while UTM runs.
 - `vmctl reset` typically takes ~50–90 s (clone, boot+agent ~15 s, testsigning
   reboot, verify); timings vary.
 
-## 5. Standard experiment loop
+## 5. Standard VM experiment loop
 
 ```sh
 cd ~/dev/hwid-lab
@@ -193,25 +196,26 @@ cd ~/dev/hwid-lab
 #  commit useful ones under lab/ or experiments/), then:
 ./vmctl run-ps experiments/my-test.ps1
 #  ... further exec / push / pull ...
-./vmctl capture-baseline --out runs/after.json  # "after" snapshot (add --vm base only for base checks)
+./vmctl capture-baseline --out runs/after.json  # "after" snapshot of the work VM
 ./vmctl diff-baseline runs/before.json runs/after.json   # changed/added/removed identifier paths
 ./vmctl logs --last 10
 ./vmctl reset                                   # roll back everything (or prune then reset)
 ```
 
-Rules for experiments:
+Rules for VM experiments:
 - One hypothesis per test; capture **before and after** values via
   `vmctl capture-baseline` (identifier JSON) or `vmctl exec` and note the
   `runs/<...>` directory in the test matrix. `capture-baseline` is read-only
   and only reports; it must not be extended to mutate identifiers.
-- `diff-baseline` ignores `utc`, `os.value.lastBootUTC` and the `arp` neighbor
-  cache by default (runtime state). Add `--include-volatile` to see them (use
-  it when deliberately testing ARP entries). `computer.value.systemUuid` is
-  **not** volatile: QEMU exposes the UTM VM UUID as SMBIOS Type 1 System UUID,
-  so it changes on every `vmctl reset`/clone and is stable within one clone.
-  After a reset, a single `computer.value.systemUuid` difference against a
-  baseline from the previous clone is expected; every other identifier path
-  must match again.
+- `diff-baseline` ignores `utc`, `os.value.lastBootUTC`, the `arp` neighbor
+  cache and `network.value[*].ifIndex` by default (runtime state; Windows
+  reassigns adapter ifIndex at boot, observed on the real laptop). Add
+  `--include-volatile` to see them (use it when deliberately testing ARP
+  entries). `computer.value.systemUuid` is **not** volatile: QEMU exposes the
+  UTM VM UUID as SMBIOS Type 1 System UUID, so it changes on every
+  `vmctl reset`/clone and is stable within one clone. After a reset, a single
+  `computer.value.systemUuid` difference against a baseline from the previous
+  clone is expected; every other identifier path must match again.
 - Use `HwidCtl.exe apply` / `restore` (not ad-hoc registry/disk scripts) for
   identifier changes; it journals originals before mutating and rolls back on
   failure. After `apply`, registry + raw VBR serial (`volumeBootSectors`) change
@@ -240,10 +244,40 @@ Rules for experiments:
   kills in a row trigger Windows Automatic Repair (WinRE, no qemu-ga → guest
   agent never answers → `vmctl start` times out). Recover with `./vmctl reset`.
 
+### Dedicated laptop rules
+
+- The laptop is driven only through its T3 Code delegated thread: send
+  follow-up prompts, wait for the run, and have the remote agent print only
+  derived booleans. Never put raw laptop identifiers (serials, UUIDs, MACs) in
+  prompts, reports or commits; raw captures stay local under `runs/realhw/`
+  (gitignored).
+- Each reboot stops at the Windows login screen. Ask the user to sign in as
+  `costa`; the elevated `HwidLab-T3Code` logon task
+  (`lab/laptop/install-autostart.ps1`) relaunches T3 Code so the environment
+  reconnects (~20–60 s). A laptop reboot is not finished until the user signs
+  in.
+- Never change Secure Boot, BitLocker, BCD or testsigning on the laptop.
+- Use `lab/laptop/phase2-realhw.ps1` (`preflight|baseline|apply|status|restore|
+  conflict|failinject|arp-auto`; options `-Layers all|no-arp|arp-only -Seed
+  -Label -CaptureAfter -ThenReboot -RebootDelaySeconds -FailAfter`). Its `Log`
+  writes via `[Console]::Out`, so functions return clean values; redirect raw
+  harness stdout to a temp file remotely and print only derived booleans.
+- `apply -Layers all` installs the static ARP spoof, which cuts network/T3
+  immediately. For ARP/reboot steps launch the harness detached with
+  `Start-Process powershell.exe -ArgumentList ... -PassThru -WindowStyle
+  Hidden` and end the turn, or use `-ThenReboot` (reboot 15 s after the
+  pre-reboot capture). Do not run those steps in the foreground.
+- Windows Defender flags the unsigned `hwidctl.exe` behavior heuristic
+  (`Behavior:Win32/Persistence.A!ml`); `C:\ProgramData\hwidlab` is excluded on
+  the laptop. If the exe is quarantined after a restore, rebuild it:
+  `Copy-Item C:\hwid-lab\lab\HwidCtl.cpp C:\ProgramData\hwidlab\HwidCtl.cpp
+  -Force; powershell -File C:\hwid-lab\lab\build-hwidctl.ps1 -Arch x64`.
+
 ## 6. Evidence and test tracking
 
 - `lab/TestMatrix.csv` is the tracking sheet (21 cases `LAB-00..LAB-20`;
-  `LAB-16..LAB-20` cover the Phase 2 user-mode layer).
+  `LAB-16..LAB-20` cover the Phase 2 user-mode layer). `LAB-16..LAB-19` also
+  have second rows targeted `Dedicated x64 laptop`.
   Keep the header exactly. Fill `Result` with `Pass`, `Partial`, `Fail`,
   `Blocked` or `Not run`, plus `Run UTC`, target label, OS build/revision,
   architecture, firmware/devices, security state, tool build, actual result and
@@ -258,10 +292,28 @@ Rules for experiments:
   `./vmctl prune --keep 40 --yes` only after confirming the evidence dirs for
   every matrix row survive (default prune keeps 20).
 
-## 7. Current state (2026-12-24, Phase 2 complete)
+## 7. Current state (2026-12-24/25, Phase 2 complete in VM and x64 laptop)
+
+- **Dedicated x64 laptop — Phase 2 complete (user-mode).** Windows 11 Home
+  26200.9457 x64, Secure Boot on, testsigning off, VBS 0, BitLocker off,
+  TPM ready, Defender on. `lab/laptop/provision-laptop.ps1` installed VS 2022
+  Build Tools + SDK/WDK 26100; `lab/build-hwidctl.ps1 -Arch x64` built
+  `hwidctl.exe` (328192 bytes, `PASS: 46 checks`).
+  `lab/laptop/phase2-realhw.ps1` passed preflight, clean baseline/status (18
+  probes observed), ARP-only auto-restore (`realhw-arp-1`), fail-inject
+  rollback (`realhw-fail4`), the registry+volume two-reboot cycle
+  (`realhw-noarp-1`, zero default diffs at the end) and the full all-layers
+  cycle (`realhw-full-1`: apply 5 journal records → reboot 3 → 5 identity
+  paths changed → restore 5 records → reboot 4 → zero default diffs; status
+  equals clean except volatile `arp.interfaceIndex`). Windows reassigns
+  `network.value[*].ifIndex` at boot on the laptop (4→7, 7→10, 11→17), so it
+  is volatile in `diff_baselines`. Defender quarantined the unsigned exe as
+  `Behavior:Win32/Persistence.A!ml` after restore; a user-approved exclusion
+  for `C:\ProgramData\hwidlab` plus a rebuild completed verification. Raw
+  evidence stays local in `runs/realhw/`; summary in `docs/test-plan.md`.
 
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
-  exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 29 unit tests
+  exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 30 unit tests
   pass (`./.conda/bin/python -m pytest`).
 - VMs: source `EyeLine Windows 11 QA` (read-only, running, original MAC
   `52:54:B9:2B:BF:0B`); base `HWID Lab Base` (stopped; cloned from source and
@@ -303,10 +355,12 @@ Rules for experiments:
   ARM64, `SecureBoot=False`, VBS 0, `dumpMode=3`, 1 disk, 1 adapter, 1 memory
   device; TPM probe remains `unknown`/`TpmWmiException` (record, not fatal).
 - Matrix: LAB-00..LAB-06 Pass, LAB-08 Partial (QEMU virtual hardware only; no
-  SMBIOS Type 2, no monitors), LAB-15 Pass, LAB-16..LAB-20 Pass (Phase 2);
-  LAB-07/LAB-09..12 Blocked (Phase 3/Phase 4), LAB-13/14 Blocked (x64 target).
+  SMBIOS Type 2, no monitors), LAB-15 Pass, LAB-16..LAB-20 Pass on `HWID Lab
+  Work` (Phase 2 VM), `LAB-16..LAB-19` Pass on `Dedicated x64 laptop` (Phase 2
+  user-mode); LAB-07/LAB-09..12 Blocked (Phase 3/Phase 4), LAB-13/14 Blocked
+  (native regression prerequisites, see `docs/test-plan.md`).
 - Not yet done: Phase 3 UEFI app/SMBIOS layer, Phase 4 ARM64 kernel driver,
-  x64 target. See `docs/roadmap.md`.
+  full native x64 regression. See `docs/roadmap.md`.
 - GitHub remote `origin` → `https://github.com/tiagoc211/hwid-lab` (private),
   `main`; `gh` is authenticated as `tiagoc211`.
 
