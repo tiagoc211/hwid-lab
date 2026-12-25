@@ -72,6 +72,7 @@ $report.computer = Probe {
         systemVendor      = $csp.Vendor
         identifyingNumber = $csp.IdentifyingNumber
         skuNumber         = (Prop $csp 'SKUNumber')
+        systemSkuNumber   = $cs.SystemSKUNumber
         biosVendor        = $bios.Manufacturer
         biosVersion       = $bios.SMBIOSBIOSVersion
         biosReleaseDate   = [string]$bios.ReleaseDate
@@ -82,6 +83,11 @@ $report.computer = Probe {
 $report.baseboard = Probe {
     $b = Get-CimInstance Win32_BaseBoard
     [ordered]@{ manufacturer = $b.Manufacturer; product = $b.Product; serialNumber = $b.SerialNumber; version = $b.Version }
+}
+
+$report.chassis = Probe {
+    $e = Get-CimInstance Win32_SystemEnclosure
+    [ordered]@{ manufacturer = $e.Manufacturer; serialNumber = $e.SerialNumber; version = $e.Version; smbiosAssetTag = $e.SMBIOSAssetTag }
 }
 
 $report.registry = Probe {

@@ -195,6 +195,57 @@ def test_baseline_without_phase2_probes_reports_added_paths():
     }
 
 
+def test_phase3_smbios_identifier_paths_are_reported():
+    before = {
+        "schema": 1,
+        "computer": {
+            "status": "observed",
+            "value": {
+                "systemUuid": "1A7FFF5A-7C8B-46F1-9293-B9F31CD9EFAD",
+                "identifyingNumber": "",
+                "skuNumber": None,
+                "systemSkuNumber": None,
+                "systemFamily": None,
+                "biosSerial": None,
+            },
+        },
+        "baseboard": {"status": "observed", "value": {"serialNumber": None}},
+        "chassis": {"status": "observed", "value": {"serialNumber": "", "smbiosAssetTag": ""}},
+        "memoryModules": {
+            "status": "observed",
+            "value": [{"deviceLocator": "DIMM 0", "partNumber": None, "serialNumber": None}],
+        },
+    }
+    after = json.loads(json.dumps(before))
+    after["computer"]["value"].update(
+        {
+            "systemUuid": "F8183664-5948-452C-A960-98402B9A18A6",
+            "identifyingNumber": "KDEWZ5N8DNG9",
+            "systemSkuNumber": "HLAB-ZH73EMK1",
+            "systemFamily": "HLAB-FYPP3EVA",
+            "biosSerial": "KDEWZ5N8DNG9",
+            # skuNumber is a separate WMI property and stays null.
+        }
+    )
+    after["chassis"]["value"]["serialNumber"] = "GBZNJM8C4X74"
+    after["memoryModules"]["value"][0].update({"partNumber": "HLAB-G42N082X", "serialNumber": "FKHJMSX8PZ3Z"})
+    changes = {c["path"]: c for c in diff_baselines(before, after)}
+    assert sorted(changes) == [
+        "chassis.value.serialNumber",
+        "computer.value.biosSerial",
+        "computer.value.identifyingNumber",
+        "computer.value.systemFamily",
+        "computer.value.systemSkuNumber",
+        "computer.value.systemUuid",
+        "memoryModules.value[0].partNumber",
+        "memoryModules.value[0].serialNumber",
+    ]
+    assert all(c["kind"] == "changed" for c in changes.values())
+    # Baseboard absence and the unrelated WMI SKU slot are not reported.
+    assert "baseboard.value.serialNumber" not in changes
+    assert "computer.value.skuNumber" not in changes
+
+
 def test_load_baseline_accepts_bom_and_rejects_bad_files(tmp_path: Path):
     p = tmp_path / "b.json"
     p.write_text("\ufeff" + json.dumps(SAMPLE_BEFORE), encoding="utf-8")
