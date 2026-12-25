@@ -510,7 +510,11 @@ def capture_baseline(vm_key: str, out_path: Path | None, timeout: float) -> None
 @main.command("diff-baseline")
 @click.argument("before", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("after", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--include-volatile", is_flag=True, help="Include utc, os lastBootUTC and the arp neighbor cache.")
+@click.option(
+    "--include-volatile",
+    is_flag=True,
+    help="Include utc, os lastBootUTC, the arp neighbor cache and network ifIndex.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Print changes as JSON.")
 @click.option("--exit-code", is_flag=True, help="Exit 1 when differences exist.")
 @handle_errors
@@ -525,7 +529,7 @@ def diff_baseline(before: Path, after: Path, include_volatile: bool, as_json: bo
     if as_json:
         click.echo(json.dumps({"before": str(before), "after": str(after), "changes": changes}, indent=2))
     elif not changes:
-        suffix = "" if include_volatile else " (volatile fields ignored: utc, os lastBootUTC, arp)"
+        suffix = "" if include_volatile else " (volatile fields ignored: utc, os lastBootUTC, arp, network ifIndex)"
         click.echo(f"no differences{suffix}")
     else:
         table = Table("Path", "Before", "After", "Kind")

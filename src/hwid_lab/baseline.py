@@ -8,6 +8,7 @@ captures can be compared path by path (changed / added / removed).
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,14 +25,25 @@ VOLATILE_PATHS: frozenset[str] = frozenset({"utc", "os.lastBootUTC", "os.value.l
 # testing deliberate ARP changes.
 VOLATILE_SUBTREES: frozenset[str] = frozenset({"arp"})
 
+# Per-boot runtime network state nested inside otherwise stable probes.  Windows
+# assigns ``ifIndex`` interface binding indices at boot; on the real laptop
+# they changed across a reboot (Wi-Fi 4->7, Ethernet 7->10, Bluetooth 11->17)
+# while adapter name/GUID/MAC/IPv4 stayed identical.  The IPv4 probe reads it
+# as ``network.value[N].ifIndex``.  Not identity: excluded by default like arp.
+VOLATILE_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^network\.value\[\d+\]\.ifIndex$"),
+)
+
 _MISSING = object()
 
 
 def is_volatile_path(path: str) -> bool:
-    """True when ``path`` is capture/boot/network-cache state, not identity."""
+    """True when ``path`` is capture/boot/network runtime state, not identity."""
     if path in VOLATILE_PATHS:
         return True
-    return any(path == root or path.startswith(root + ".") for root in VOLATILE_SUBTREES)
+    if any(path == root or path.startswith(root + ".") for root in VOLATILE_SUBTREES):
+        return True
+    return any(pattern.match(path) for pattern in VOLATILE_PATH_PATTERNS)
 
 
 def load_baseline(path: str | Path) -> dict[str, Any]:
@@ -91,8 +103,9 @@ def diff_baselines(
 
     Each change is ``{"path", "kind", "before", "after"}`` where ``kind`` is
     ``changed``, ``added``, or ``removed``.  Volatile paths (capture time, last
-    boot time, ARP/neighbor cache) are skipped unless ``include_volatile`` is
-    true.  Empty containers that gained/lost children on one side are reported
+    boot time, ARP/neighbor cache, per-boot network ``ifIndex``) are skipped
+    unless ``include_volatile`` is true.  Empty containers that gained/lost
+    children on one side are reported
     through those children only (no spurious ``[] -> removed`` row for the
     parent).
     """

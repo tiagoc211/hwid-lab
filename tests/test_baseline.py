@@ -64,6 +64,30 @@ def test_volatile_fields_ignored_by_default_but_can_be_included():
     assert all(c["kind"] in {"changed", "added"} for c in volatile)
 
 
+def test_network_ifindex_is_volatile_runtime_state():
+    # Real hardware: Windows reassigns adapter ifIndex across a reboot while
+    # name/GUID/MAC/IPv4 stay identical.
+    before = {
+        "utc": "2026-12-24T19:41:57Z",
+        "network": {
+            "status": "observed",
+            "value": [
+                {"name": "Wi-Fi 2", "ifIndex": 4, "mac": "AA:BB:CC:DD:EE:01"},
+                {"name": "Ethernet 2", "ifIndex": 7, "mac": "AA:BB:CC:DD:EE:02"},
+            ],
+        },
+    }
+    after = json.loads(json.dumps(before))
+    after["network"]["value"][0]["ifIndex"] = 7
+    after["network"]["value"][1]["ifIndex"] = 10
+    assert diff_baselines(before, after) == []
+    volatile = {c["path"] for c in diff_baselines(before, after, include_volatile=True)}
+    assert volatile == {"network.value[0].ifIndex", "network.value[1].ifIndex"}
+    # The adapter's real identity fields are still compared.
+    after["network"]["value"][0]["mac"] = "AA:BB:CC:DD:EE:99"
+    assert {c["path"] for c in diff_baselines(before, after)} == {"network.value[0].mac"}
+
+
 def test_arp_cache_changes_do_not_hide_real_identifier_changes():
     before = {
         "utc": "2026-12-24T06:00:00Z",
