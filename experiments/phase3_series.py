@@ -437,7 +437,7 @@ def main() -> int:
             "open_root rc=0",
             "mode=probe (probe)",
             f"seed={SEED}",
-            "fields=0x0F",
+            "fields=0x1F",
             "chain=windows",
             "config_file=found",
             "sha256_selftest=ok",
@@ -494,7 +494,7 @@ def main() -> int:
         for needle in (
             "mode=patch (patch)",
             f"seed={SEED}",
-            "fields=0x0F",
+            "fields=0x1F",
             "chain=windows",
             "config_file=found",
             "sha256_selftest=ok",
@@ -638,7 +638,7 @@ def main() -> int:
         for needle in (
             "mode=probe (probe)",
             f"seed={SEED}",
-            "fields=0x0F",
+            "fields=0x1F",
             "chain=skip",
             "config_file=found",
             "sha256_selftest=ok",

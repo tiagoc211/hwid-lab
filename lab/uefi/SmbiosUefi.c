@@ -10,7 +10,8 @@
 //            Type 1  Serial Number, UUID, SKU Number, Family
 //            Type 2  Serial Number            (only if the firmware has one)
 //            Type 3  Serial Number
-//            Type 17 Serial Number, Part Number (each DIMM/device, index-based)
+//            Type 17 Serial Number, Part Number (each populated DIMM/device,
+//                    index-based; Size == 0 empty slots are skipped)
 //          re-serialize, build new SMBIOS 3.0 and/or 2.1 entry points, replace
 //          the UEFI configuration tables via InstallConfigurationTable, write
 //          the report + raw before/after tables, then chainload Windows.
@@ -19,7 +20,7 @@
 //
 // Optional config keys:
 //   fields=<decimal bitmask>  limits what patch rewrites (1=T1 strings,
-//                             2=T1 UUID, 4=T3 serial, 8=T17, 16=T2; default 15)
+//                             2=T1 UUID, 4=T3 serial, 8=T17, 16=T2; default 31)
 //   chain=skip                diagnostic: write the report and return to the
 //                             firmware instead of chainloading Windows
 //
@@ -452,8 +453,8 @@ typedef struct {
 } EPS;
 
 #define MAX_STRUC 192
-#define MAX_STRS 16
-#define STR_MAX 64
+#define MAX_STRS 24
+#define STR_MAX 255
 #define RAW_CAP 65535
 
 typedef struct {
@@ -716,7 +717,7 @@ static EFI_STATUS chainload_windows(EFI_HANDLE ImageHandle) {
 // "chain=skip" (one per line)
 // ---------------------------------------------------------------------------
 static u8 g_cfg_found;
-static u32 g_fields = 0xF; // patch selector: 1=T1 strings, 2=T1 UUID, 4=T3 serial, 8=T17
+static u32 g_fields = 0x1F; // patch selector: 1=T1 strings, 2=T1 UUID, 4=T3 serial, 8=T17, 16=T2
 static u8 g_chain = 1;     // 0 when "chain=skip" (do not chainload Windows)
 
 static u32 parse_uint(const char *s, u32 len) {
@@ -735,7 +736,7 @@ static void load_config(char *mode, u32 modecap, char *seed, u32 seedcap) {
     s_copy(mode, modecap, "probe");
     s_copy(seed, seedcap, "default");
     g_cfg_found = 0;
-    g_fields = 0xF;
+    g_fields = 0x1F;
     g_chain = 1;
     u32 n = read_file(kCfgPath, g_cfg, sizeof(g_cfg));
     if (n == 0xFFFFFFFFu || n == 0) return;
@@ -804,15 +805,26 @@ static u32 apply_patches(const char *seed, u32 *applied, u32 *skipped) {
                 set_string_logged(s, 0x07, val, "chassis-serial", applied);
             }
         } else if (type == 17) {
+            // Only populated memory devices (Size at 0x0C != 0) are patched and
+            // indexed; OEM tables often list empty slots as Type 17 with Size 0.
+            u16 msize = ((u32)s->fmt[1] >= 0x0E) ? (u16)((u16)s->fmt[0x0C] | ((u16)s->fmt[0x0D] << 8)) : 0;
             if (g_fields & 8) {
-                make_domain(dom, "memory-serial", mem_idx);
-                derive_token(seed, dom, val, 12);
-                set_string_logged(s, 0x18, val, "memory-serial", applied);
-                make_domain(dom, "memory-part", mem_idx);
-                derive_prefixed(seed, dom, "HLAB-", 8, val);
-                set_string_logged(s, 0x1A, val, "memory-part", applied);
+                if (msize == 0) {
+                    r_s("patch type=17 handle=0x"); r_hex(s->handle, 4);
+                    r_s(" memory-device: empty slot (size=0) skipped\r\n");
+                    *skipped += 1;
+                } else {
+                    make_domain(dom, "memory-serial", mem_idx);
+                    derive_token(seed, dom, val, 12);
+                    set_string_logged(s, 0x18, val, "memory-serial", applied);
+                    make_domain(dom, "memory-part", mem_idx);
+                    derive_prefixed(seed, dom, "HLAB-", 8, val);
+                    set_string_logged(s, 0x1A, val, "memory-part", applied);
+                    mem_idx++;
+                }
+            } else if (msize != 0) {
+                mem_idx++;
             }
-            mem_idx++;
         }
     }
     if (g_counts[2] == 0) {
