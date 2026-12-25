@@ -172,19 +172,50 @@ without kernel or firmware, verified through the read-only baseline capture.
   discarded by `vmctl reset`; matrix rows updated with the green series and
   child evidence.
 
-### Phase 3 — UEFI / SMBIOS layer (ARM64 first)
+### Phase 3 — UEFI / SMBIOS layer (DONE, 2026-12-25)
 
-- Build a UEFI application (EDK2, `ArmVirtQemu` target, AArch64) that inspects
-  and can patch SMBIOS tables exposed by QEMU before Windows boots.
-- Boot it from the work VM (e.g., via UEFI shell or startup script in ESP;
-  requires booting the clone with a way to run the app — evaluate UEFI shell
-  ISO, `startup.nsh`, or network boot).
-- Verify with `Inventory.cpp --counts` / Windows `GetSystemFirmwareTable` and
-  WMI comparisons. Study differences between OVMF/QEMU SMBIOS and real
-  AMI/Dell firmware; mark anything virtual-only as `Partial`.
-- Recovery: if the clone boot-loops, `./vmctl reset`. Never touch the base.
-- **Exit:** SMBIOS changes observable in-guest before/after, reproducible from
-  reset; boot loop recovery proven.
+Plan was: build a UEFI application that inspects and can patch SMBIOS tables
+exposed by QEMU before Windows boots, verify it in-guest and prove recovery.
+
+- `lab/uefi/SmbiosUefi.c` (own freestanding UEFI app, MSVC
+  `/SUBSYSTEM:EFI_APPLICATION`, no EDK2/CRT; built in-guest for ARM64 and x64
+  by `lab/uefi/build-smbios.ps1`) runs as a one-shot firmware boot application
+  (`bcdedit /copy {bootmgr}` + path override + `{fwbootmgr} bootsequence`;
+  `lab/uefi/stage-smbios.ps1`). It parses the SMBIOS 3.0 table (and 2.x when
+  present), writes a report + raw before/after tables to the ESP, and
+  chainloads `\EFI\Microsoft\Boot\bootmgfw.efi` with `LoadImage`/`StartImage`
+  because returning to firmware idles instead of continuing to Windows.
+- Patch mode rewrites a copy of the table from a seed: Type 1 serial, UUID,
+  SKU and family; Type 2/3 serial; Type 17 serial and part number. Rebuilt
+  table + SMBIOS3/2.1 entry point(s) are allocated as `EfiRuntimeServicesData`
+  below 4 GiB (`AllocateMaxAddress`) and installed with
+  `InstallConfigurationTable` (`EfiLoaderData` pages were reclaimed by Windows
+  and made `mssmbios` reject the table — see `docs/test-plan.md`).
+- Windows accepts the rebuilt table: `GetSystemFirmwareTable('RSMB')` payload
+  equals the app's `smbios-raw-after.bin` byte-for-byte (376 → 457 bytes,
+  `mssmbios\Data\SMBiosData` 384 → 465 bytes) and the baseline diff is exactly
+  8 SMBIOS-derived paths (system UUID, system serial/bios serial, system SKU
+  via `Win32_ComputerSystem.SystemSKUNumber`, system family, chassis serial,
+  DIMM serial, DIMM part). Counts are unchanged (`system=1, board=0, chassis=1,
+  memoryDevice=1`). A normal reboot restores the original table with zero
+  diffs; no journal is needed. `copy` mode re-installs an unchanged relocated
+  table (relocation self-test); `fields=` isolates single fields.
+- Recovery proven: `chain=skip` makes the app return to firmware which idles
+  (agent never answers); `vmctl stop --vm work --kill` + `vmctl start --vm
+  work` boots Windows directly because the one-shot `bootsequence` was consumed,
+  and `vmctl reset` discards the custom firmware entry and staged ESP files
+  (only the new clone's System UUID differs).
+- Green series: `runs/20261225T030720Z-phase3-series/`
+  (`experiments/phase3_series.py`: reset → build ARM64+x64 → probe → patch →
+  normal-reboot revert → recovery drill → reset). Manual evidence:
+  `runs/phase3/` (`probe1/`, `patch1/` failed allocation, `patch2/` fixed,
+  `chainskip/`). Matrix: `LAB-07` Pass, `LAB-21..LAB-25` Pass on `HWID Lab
+  Work`. Scope is QEMU/OVMF only: OEM firmware quirks and SMBIOS 2.x entry
+  points are untested; the x64 image cross-builds but has not been booted on
+  the laptop (Phase 5).
+- **Exit criteria met:** SMBIOS changes are observable in-guest before/after,
+  reproducible from reset (not a UEFI shell/startup.nsh — a one-shot firmware
+  boot entry was used instead), and boot-loop/firmware-idle recovery is proven.
 
 ### Phase 4 — ARM64 kernel driver (test signing)
 

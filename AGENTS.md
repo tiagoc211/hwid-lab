@@ -164,6 +164,36 @@ active ifIndex. All changes are journaled to
 `C:\ProgramData\hwidlab\hwidctl-journal.tsv`. A fresh reset clone has no
 `hwidctl.exe` or journal; push/build again after every reset.
 
+Phase 3 UEFI SMBIOS app (`lab/uefi/SmbiosUefi.c` + helpers):
+
+```sh
+./vmctl push --vm work lab/uefi/SmbiosUefi.c 'C:\ProgramData\hwidlab\uefi\smbios.c'
+./vmctl run-ps --vm work --timeout 300 --label build-smbios lab/uefi/build-smbios.ps1
+# x64 cross-build (not booted on the laptop yet):
+./vmctl run-ps --vm work --timeout 300 --label build-smbios-x64 lab/uefi/build-smbios.ps1 -- -Arch x64 -Out 'C:\ProgramData\hwidlab\uefi\smbios-x64.efi'
+# stage: copies smbios.efi + config to ESP and arms a one-shot firmware boot
+./vmctl run-ps --vm work --timeout 90 --label stage-smbios lab/uefi/stage-smbios.ps1 -- -Mode patch -Seed demo-1
+# reboot the staged clone (in-guest shutdown /r /t 0 /f, sleep ~8, then start);
+# the app chainloads Windows itself, so the agent comes back in ~20-31 s:
+./vmctl exec --vm work --timeout 20 -- cmd.exe /c "shutdown /r /t 0 /f"; sleep 8; ./vmctl start --vm work --timeout 300
+# collect report + raw tables from the ESP and Windows' raw view:
+./vmctl run-ps --vm work --timeout 90 --label collect-smbios lab/uefi/collect-smbios.ps1
+./vmctl run-ps --vm work --timeout 90 --label dump-windows lab/uefi/dump-windows-smbios.ps1
+# full repeatable series (~10 min): writes runs/<stamp>-phase3-series/{summary.txt,meta.json,...}
+./.conda/bin/python experiments/phase3_series.py
+```
+
+`stage-smbios.ps1` params: `-Mode probe|patch`, `-Seed <text>`,
+`-Fields <decimal bitmask>` (`1` Type 1 strings, `2` Type 1 UUID, `4` Type 3
+serial, `8` Type 17, `16` Type 2; default `15`), `-Chain skip` (diagnostic:
+write the report and return to firmware instead of chainloading Windows).
+Config lives at `\EFI\hwidlab\smbios-config.txt` on the ESP; app outputs
+(`smbios-report.txt`, `smbios-raw-before.bin`, `smbios-raw-after.bin`,
+`smbios-chainload-failed.txt`) are collected to `C:\ProgramData\hwidlab\uefi\out\`.
+`./vmctl run-ps ... <script> -- <extra args>` needs the `--` before script
+parameters. A fresh reset clone has no `C:\ProgramData\hwidlab\uefi` and no
+custom firmware entries; push/build/stage again after every reset.
+
 ### Work profiles (Secure Boot / test signing)
 
 UTM's QEMU backend has **no separate Secure Boot setting**: it boots its
@@ -312,8 +342,44 @@ Rules for VM experiments:
   for `C:\ProgramData\hwidlab` plus a rebuild completed verification. Raw
   evidence stays local in `runs/realhw/`; summary in `docs/test-plan.md`.
 
+- **Phase 3 complete (QEMU/OVMF work VM)** — `lab/uefi/SmbiosUefi.c`, our own
+  freestanding UEFI SMBIOS app (MSVC `/GS- /W4 /WX /Zl`, linked
+  `/SUBSYSTEM:EFI_APPLICATION /ENTRY:UefiMain /NODEFAULTLIB /MACHINE:ARM64`;
+  x64 cross-build OK, 26624 B in the green series, not booted on the laptop).
+  Runs as a one-shot firmware boot app (`bcdedit /copy {bootmgr}` +
+  `\EFI\hwidlab\smbios.efi` + `{fwbootmgr} bootsequence`;
+  `lab/uefi/stage-smbios.ps1`), writes
+  `smbios-report.txt` + raw before/after tables to the ESP, then chainloads
+  `\EFI\Microsoft\Boot\bootmgfw.efi` (`LoadImage`/`StartImage`; returning to
+  firmware idles). Modes `probe`/`patch`/`copy`; patch rewrites Type 1
+  serial/UUID/SKU/family, Type 2/3 serial, Type 17 serial/part from seed
+  (`SHA-256("hwidlab/smbios/v1/"+domain+":"+seed)`, Crockford base32; UUID
+  v4/variant bits, little-endian layout); rebuilt table + SMBIOS3 entry point
+  allocated as `EfiRuntimeServicesData` below 4 GiB (`0xFFFE0000`,
+  `low4g=1 memtype=runtime`) via `AllocateMaxAddress`. Windows accepts it:
+  `GetSystemFirmwareTable('RSMB')` payload == `smbios-raw-after.bin`
+  byte-for-byte (376 → 457 B; 384 → 465 B with header; `mssmbios\Data\SMBiosData`
+  384 → 465 B), baseline diff exactly 8 paths (UUID, system serial, bios
+  serial, `systemSkuNumber`, `systemFamily`, chassis serial, DIMM serial, DIMM
+  part), counts unchanged; normal reboot restores the original table (zero
+  diffs). `chain=skip` reliably reproduces the firmware-idle failure: 6/6
+  agent polls unanswered, VM still `started`; `vmctl stop --vm work --kill` +
+  `vmctl start --vm work` boots Windows directly (bootsequence consumed);
+  `vmctl reset` discards the custom firmware entry + ESP files (only the new
+  clone's `computer.value.systemUuid` differs). Green series:
+  `runs/20261225T030720Z-phase3-series` (`summary.txt`, `meta.json`,
+  `baselines/`, `artifacts/{probe,patch,revert,drill}/`), run by
+  `experiments/phase3_series.py` (reset → ARM64+x64 build → probe → patch →
+  normal-reboot revert → recovery drill → reset). Manual evidence:
+  `runs/phase3/` (`probe1/`, `patch1/` failed `EfiLoaderData` attempt,
+  `patch2/` fixed, `chainskip/`).
+- Baseline capture also includes `computer.value.systemSkuNumber` (from
+  `Win32_ComputerSystem.SystemSKUNumber`) and the `chassis` probe
+  (`manufacturer`, `serialNumber`, `version`, `smbiosAssetTag` from
+  `Win32_SystemEnclosure`); `Win32_ComputerSystemProduct.SKUNumber` is not the
+  Type 1 SKU surface.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
-  exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 30 unit tests
+  exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).
 - VMs: source `EyeLine Windows 11 QA` (read-only, running, original MAC
   `52:54:B9:2B:BF:0B`); base `HWID Lab Base` (stopped; cloned from source and
@@ -354,13 +420,15 @@ Rules for VM experiments:
 - Health baseline (`runs/baseline-health.json`): Windows 11 Home 26300.10251
   ARM64, `SecureBoot=False`, VBS 0, `dumpMode=3`, 1 disk, 1 adapter, 1 memory
   device; TPM probe remains `unknown`/`TpmWmiException` (record, not fatal).
-- Matrix: LAB-00..LAB-06 Pass, LAB-08 Partial (QEMU virtual hardware only; no
-  SMBIOS Type 2, no monitors), LAB-15 Pass, LAB-16..LAB-20 Pass on `HWID Lab
-  Work` (Phase 2 VM), `LAB-16..LAB-19` Pass on `Dedicated x64 laptop` (Phase 2
-  user-mode); LAB-07/LAB-09..12 Blocked (Phase 3/Phase 4), LAB-13/14 Blocked
-  (native regression prerequisites, see `docs/test-plan.md`).
-- Not yet done: Phase 3 UEFI app/SMBIOS layer, Phase 4 ARM64 kernel driver,
-  full native x64 regression. See `docs/roadmap.md`.
+- Matrix: LAB-00..LAB-06 Pass, LAB-07 Pass (Phase 3, QEMU/OVMF only), LAB-08
+  Partial (QEMU virtual hardware only; no SMBIOS Type 2, no monitors), LAB-09..12
+  Blocked (Phase 4), LAB-15 Pass, LAB-16..LAB-20 Pass on `HWID Lab Work`
+  (Phase 2 VM), `LAB-16..LAB-19` Pass on `Dedicated x64 laptop` (Phase 2
+  user-mode), LAB-21..LAB-25 Pass on `HWID Lab Work` (Phase 3 UEFI/SMBIOS),
+  LAB-13/14 Blocked (native regression prerequisites, see `docs/test-plan.md`).
+- Not yet done: Phase 4 ARM64 kernel driver, Phase 5 native x64 regression
+  (including booting the x64 `smbios-x64.efi` on the laptop) and OEM-firmware
+  SMBIOS validation. See `docs/roadmap.md`.
 - GitHub remote `origin` → `https://github.com/tiagoc211/hwid-lab` (private),
   `main`; `gh` is authenticated as `tiagoc211`.
 
@@ -423,3 +491,38 @@ Rules for VM experiments:
   stdout. A fresh reset clone has neither `hwidctl.exe` nor the journal — push
   and build again. Manual experiments left `runs/baseline-p2-*.json`; the
   repeatable full series is `experiments/phase2_series.py` (~8-10 min).
+- Phase 3 / `SmbiosUefi.c` specifics: the app runs from a one-shot firmware
+  boot entry (`bcdedit /copy {bootmgr} /d "HWID Lab UEFI SMBIOS"`, `/set {id}
+  path \EFI\hwidlab\smbios.efi`, `/set {fwbootmgr} bootsequence {id}`); the
+  firmware consumes `bootsequence`, so the entry fires once and later normal
+  reboots go straight to Windows. Returning from a custom firmware entry does
+  not boot Windows — the firmware idles and the agent never answers; the app
+  chainloads `\EFI\Microsoft\Boot\bootmgfw.efi` itself. If the app returns
+  without chainloading (or chainload fails; `smbios-chainload-failed.txt` on
+  the ESP), recover with `./vmctl stop --vm work --kill` then `./vmctl start
+  --vm work --timeout 300` (bootsequence is already consumed) — no reset
+  needed; `./vmctl reset` is the ultimate recovery (use it if Windows itself
+  fails to boot, e.g. WinRE after repeated hard kills). `chain=skip` in the
+  config reproduces the idle failure deliberately; `copy` mode re-installs an
+  unchanged relocated table; `fields=<bitmask>` isolates single patch fields.
+  The rebuilt table and SMBIOS3 entry point MUST be allocated as
+  `EfiRuntimeServicesData` (memtype 6) below 4 GiB via `AllocateMaxAddress`
+  (type 1): `EfiLoaderData` pages get reclaimed before `mssmbios` reads them,
+  and Windows then rejects the table (no `mssmbios\Data\SMBiosData` value,
+  `GetSystemFirmwareTable('RSMB')` error 1450, WMI falls back to ACPI IDs
+  `BOCHS_`/`BXPC____`). The SMBIOS3 entry-point checksum covers all 24 (0x18)
+  bytes, not bytes 0–0x0F. On QEMU/OVMF the table is 376 B, 9 structures, no
+  Type 2 (so `applied=7 skipped=1`; `Win32_BaseBoard` stays null). Windows
+  surfaces: Type 1 serial → `Win32_ComputerSystemProduct.IdentifyingNumber` +
+  `Win32_BIOS.SerialNumber`; Type 1 SKU → `Win32_ComputerSystem.SystemSKUNumber`
+  (CSP `SKUNumber` stays empty); Family → `Win32_ComputerSystem.SystemFamily`;
+  Type 3 serial → `Win32_SystemEnclosure.SerialNumber`; Type 17 → DIMM
+  serial/part. Changes are volatile (normal reboot restores the firmware
+  table, zero baseline diffs); no journal. `stage-smbios.ps1` removes old
+  ESP reports/raw tables before each run; `collect-smbios.ps1` copies them to
+  `C:\ProgramData\hwidlab\uefi\out\` (and prints `--- S:\EFI\hwidlab missing ---`
+  on a fresh clone). `./vmctl run-ps ... <script> -- <args>` needs the `--`.
+  `vmctl reset` refuses while `HWID Lab Base` is running; if the base is found
+  started (it should normally be stopped), stop it with `./vmctl stop --vm
+  base --request` first. The x64 `smbios-x64.efi` is only a cross-build check
+  so far; the ARM64 image is the one staged on the work ESP.
