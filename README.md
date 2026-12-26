@@ -311,9 +311,14 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
 - Kernel disk-serial filter (`HwidDisk`, seed `phase4-disk-laptop`): 6 paths
   (2 disks × `disks.serialNumber`, `gpt.serialNumber`,
   `physicalDisks.serialNumber`).
-- Total vs the clean laptop baseline: **20 baseline paths**.
-- Not yet covered: NIC MAC, GPU, memory, raw pass-through disk serial reads;
-  ARP is per-boot and off by default in the persistent layer.
+- NIC MAC (user-mode `NetworkAddress` keyword, Realtek Ethernet only): 1 path
+  (`network.value[1].mac` → `02-8F-EA-83-2D-7A`); the active Intel Wi-Fi
+  adapter does not support that keyword and is unchanged.
+- Total vs the clean laptop baseline: **21 baseline paths**.
+- Not yet covered: Wi-Fi NIC MAC (needs an NDIS lightweight filter), GPU,
+  memory, raw pass-through disk serial reads; ARP is per-boot and off by
+  default in the persistent layer. Undo NIC MAC: remove `NetworkAddress` from
+  the adapter class key + `Restart-NetAdapter`.
 - Undo: `hwidctl.exe restore` (user-mode journal) + reboot; remove `HwidDisk`
   from `UpperFilters` with `install-hwiddisk.ps1 -Action uninstall` + reboot;
   `lab/laptop/phase3-realhw.ps1 -Step bootorder -Move after-bootmgr` + reboot

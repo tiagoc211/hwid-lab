@@ -401,10 +401,11 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-27`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-28`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
-  `LAB-27` Phase 4 disk-serial filter). `LAB-16..LAB-19`, `LAB-07`,
+  `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
+  keyword, laptop Partial). `LAB-16..LAB-19`, `LAB-07`,
   `LAB-21..LAB-23`, `LAB-26`, `LAB-09`, `LAB-27` also have second rows targeted
   `Dedicated x64 laptop`.
   Keep the header exactly. Fill `Result` with `Pass`, `Partial`, `Fail`,
@@ -539,9 +540,18 @@ Rules for VM experiments:
   clean baseline: 9 SMBIOS + 5 user-mode + 6 disk = 20 paths. Evidence:
   `runs/phase4/vm-disk-{before,after,after2,reverted}.json`, laptop
   `runs/realhw/phase3/p3-diskpatch-baseline-before.json`. Matrix: `LAB-27`
-  (VM + laptop). Not yet: raw pass-through disk serials (ATA IDENTIFY / SCSI
-  VPD 0x80 / NVMe Identify), model strings, NIC MAC, GPU, memory, dump
-  analysis (`LAB-12`).
+  (VM + laptop). NIC MAC so far: vendor `NetworkAddress` keyword on the laptop's
+  disconnected Realtek Ethernet (class key `{4d36e972-...}` instance matched by
+  `NetCfgInstanceId == [string]$adapter.InterfaceGuid`; value =
+  `02` + `sha256("hwidlab/mac/v1/phase4-mac-laptop:ethernet")[:10]` uppercase,
+  then `Restart-NetAdapter`; baseline `network.value[1].mac` changed, APIPA
+  ipv4 changed as side effect). Intel Wi-Fi adapter does NOT support the
+  keyword (MAC unchanged) -> Wi-Fi MAC needs an NDIS LWF; not done. Revert:
+  remove `NetworkAddress` + `Restart-NetAdapter`. Matrix `LAB-28` Partial.
+  Laptop total vs clean baseline: 21 paths (9 SMBIOS + 5 user-mode + 6 disk +
+  1 Ethernet MAC). Not yet: NDIS LWF for Wi-Fi MAC, raw pass-through disk
+  serials (ATA IDENTIFY / SCSI VPD 0x80 / NVMe Identify), model strings, GPU,
+  memory, dump analysis (`LAB-12`).
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).

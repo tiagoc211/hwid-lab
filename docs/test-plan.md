@@ -983,7 +983,25 @@ Notes and gotchas:
   IDENTIFY DEVICE serial, `IOCTL_SCSI_PASS_THROUGH` INQUIRY VPD 0x80,
   `IOCTL_STORAGE_QUERY_PROPERTY` `StorageDeviceProtocolSpecificProperty` /
   NVMe Identify), `ProductId`/`VendorId` strings (model), memory DIMM data
-  beyond SMBIOS, NIC MAC (NDIS), GPU.
+  beyond SMBIOS, GPU.
+
+### NIC MAC — vendor `NetworkAddress` keyword (laptop, Partial)
+
+On the laptop (2026-12-26) the **Realtek Gaming GbE** adapter (`Ethernet 2`,
+Disconnected) accepted the vendor `NetworkAddress` REG_SZ keyword on its class
+key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\<instance>`,
+matched by `NetCfgInstanceId == adapter InterfaceGuid`): after
+`Restart-NetAdapter` only that adapter, `Get-NetAdapter` MAC and
+`network.value[1].mac` became `02-8F-EA-83-2D-7A`
+(= `02` + first 10 hex of `SHA-256("hwidlab/mac/v1/phase4-mac-laptop:ethernet")`,
+locally administered unicast); `network.value[1].ipv4[0]` APIPA address changed
+as a restart side effect. The active **Intel Wireless-AC 9560** (`Wi-Fi 2`, the
+T3 path) does not support `NetworkAddress` and stayed unchanged. MAC changes
+via this keyword are applied by the miniport driver at adapter init (persist
+across reboot while the value is present). Revert: remove the value +
+`Restart-NetAdapter`. Evidence: `runs/realhw/phase3/p3-mac-baseline-before.json`.
+Matrix: `LAB-28` (Partial, laptop). Wi-Fi MAC requires an NDIS lightweight
+filter (not implemented).
 
 ## Quick smoke suite (≈2 min)
 
