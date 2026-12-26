@@ -985,23 +985,54 @@ Notes and gotchas:
   NVMe Identify), `ProductId`/`VendorId` strings (model), memory DIMM data
   beyond SMBIOS, GPU.
 
-### NIC MAC — vendor `NetworkAddress` keyword (laptop, Partial)
+### NIC MAC — `NetworkAddress` keyword + keyword exposure (Wi-Fi + Ethernet, Pass)
 
-On the laptop (2026-12-26) the **Realtek Gaming GbE** adapter (`Ethernet 2`,
-Disconnected) accepted the vendor `NetworkAddress` REG_SZ keyword on its class
-key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\<instance>`,
-matched by `NetCfgInstanceId == adapter InterfaceGuid`): after
-`Restart-NetAdapter` only that adapter, `Get-NetAdapter` MAC and
-`network.value[1].mac` became `02-8F-EA-83-2D-7A`
-(= `02` + first 10 hex of `SHA-256("hwidlab/mac/v1/phase4-mac-laptop:ethernet")`,
-locally administered unicast); `network.value[1].ipv4[0]` APIPA address changed
-as a restart side effect. The active **Intel Wireless-AC 9560** (`Wi-Fi 2`, the
-T3 path) does not support `NetworkAddress` and stayed unchanged. MAC changes
-via this keyword are applied by the miniport driver at adapter init (persist
-across reboot while the value is present). Revert: remove the value +
-`Restart-NetAdapter`. Evidence: `runs/realhw/phase3/p3-mac-baseline-before.json`.
-Matrix: `LAB-28` (Partial, laptop). Wi-Fi MAC requires an NDIS lightweight
-filter (not implemented).
+Implemented as `lab/mac-spoof.ps1` (`apply|revert|status`; laptop + VM tested):
+
+- Derivation: `02` + first 5 bytes of `SHA-256("hwidlab/net/v1/" + seed + ":" +
+  orig_mac_12hex_lower)`, uppercase 12 hex (locally administered unicast).
+- The miniport applies the `NetworkAddress` REG_SZ value on the adapter's class
+  key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-...}\<instance>`
+  matched by `NetCfgInstanceId == {InterfaceGuid}`) at adapter init, after
+  `Restart-NetAdapter`. The Realtek Ethernet driver already exposes the
+  `Ndi\Params\NetworkAddress` keyword definition; the Intel Wi-Fi driver hides
+  it and ignores `NetworkAddress` until that definition exists. `apply` creates
+  `Ndi\Params\NetworkAddress` (`ParamDesc="Network Address"`, `default=<orig>`,
+  `LimitText=12`, `Optional=1`, `type=edit`, `UpperCase=1`) when missing and
+  records whether it created the subkey.
+- Journal: `C:\ProgramData\hwidlab\mac-journal.json` — one entry per adapter
+  (`guid,name,classKey,original,spoof,seed,createdParamKey,hadValue`); originals
+  never leave the machine and console output prints only booleans/tokens.
+  `apply` is idempotent (always re-derives from the journaled original, never
+  from an already-spoofed MAC). `revert` deletes `NetworkAddress`, removes the
+  parameter subkey only when the journal says we created it, and restarts the
+  adapter.
+- Laptop (seed `phase4-net-laptop`, 2026-12-26): Wi-Fi 2 (Intel AC 9560, the T3
+  path) `02-F9-E1-A7-99-F1` = `02` + `sha256("hwidlab/net/v1/phase4-net-laptop:185680f81169")[:10]`;
+  Ethernet 2 (Realtek, disconnected) `02-B7-CA-12-19-C2` =
+  `02` + `sha256("hwidlab/net/v1/phase4-net-laptop:e4e74934997a")[:10]`.
+  Baseline diff `p3-p4apply` vs `p3-diskpatch`: `network.value[0].mac` and
+  `network.value[1].mac` changed, plus volatile IPv4 (Wi-Fi DHCP lease and
+  Ethernet APIPA changed after the restart). Revert: `p3-p4revert` vs
+  `p3-diskpatch` = 0 differences (both hardware MACs back, Wi-Fi param subkey
+  removed). Wi-Fi restart drops a T3 session carried over Wi-Fi for ~10–20 s,
+  so run `apply`/`revert` detached (`Start-Process powershell -File wrapper.ps1
+  *> log`) and read the log after reconnect. Persists across reboots via the
+  class-key value; Bluetooth PAN is untouched.
+- Evidence: `runs/realhw/phase3/p3-p4apply-baseline-before.json`,
+  `runs/realhw/phase3/p3-p4revert-baseline-before.json`,
+  `runs/realhw/phase3/p3-p4mac-baseline-before.json` (intermediate manual
+  attempts), `p3-diskpatch-baseline-before.json` (pre-MAC reference). Matrix:
+  `LAB-28` (Pass, laptop).
+- Distinct from LWF OID interception: `HwidNet` (LAB-29, VM-only negative
+  result) registers and intercepts `OID_802_3_CURRENT_ADDRESS`/
+  `OID_802_3_PERMANENT_ADDRESS` but `Get-NetAdapter` / IP Helper keep reporting
+  the original MAC because NDIS caches the adapter MAC; it was uninstalled from
+  the work VM and is not deployed. The `NetworkAddress` keyword changes the
+  adapter MAC at the miniport, so every consumer sees the derived MAC.
+- Not yet: unified machine seed across layers (currently `phase4-net-laptop`),
+  Wi-Fi MAC persistence across a reboot not separately captured, raw disk
+  pass-through serials, model strings, GPU.
 
 ## Quick smoke suite (≈2 min)
 

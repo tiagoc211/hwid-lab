@@ -401,11 +401,12 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-28`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-29`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
-  keyword, laptop Partial). `LAB-16..LAB-19`, `LAB-07`,
+  keyword + parameter exposure, laptop Pass, `LAB-29` HwidNet LWF VM-only
+  negative result). `LAB-16..LAB-19`, `LAB-07`,
   `LAB-21..LAB-23`, `LAB-26`, `LAB-09`, `LAB-27` also have second rows targeted
   `Dedicated x64 laptop`.
   Keep the header exactly. Fill `Result` with `Pass`, `Partial`, `Fail`,
@@ -540,18 +541,50 @@ Rules for VM experiments:
   clean baseline: 9 SMBIOS + 5 user-mode + 6 disk = 20 paths. Evidence:
   `runs/phase4/vm-disk-{before,after,after2,reverted}.json`, laptop
   `runs/realhw/phase3/p3-diskpatch-baseline-before.json`. Matrix: `LAB-27`
-  (VM + laptop). NIC MAC so far: vendor `NetworkAddress` keyword on the laptop's
-  disconnected Realtek Ethernet (class key `{4d36e972-...}` instance matched by
-  `NetCfgInstanceId == [string]$adapter.InterfaceGuid`; value =
-  `02` + `sha256("hwidlab/mac/v1/phase4-mac-laptop:ethernet")[:10]` uppercase,
-  then `Restart-NetAdapter`; baseline `network.value[1].mac` changed, APIPA
-  ipv4 changed as side effect). Intel Wi-Fi adapter does NOT support the
-  keyword (MAC unchanged) -> Wi-Fi MAC needs an NDIS LWF; not done. Revert:
-  remove `NetworkAddress` + `Restart-NetAdapter`. Matrix `LAB-28` Partial.
-  Laptop total vs clean baseline: 21 paths (9 SMBIOS + 5 user-mode + 6 disk +
-  1 Ethernet MAC). Not yet: NDIS LWF for Wi-Fi MAC, raw pass-through disk
-  serials (ATA IDENTIFY / SCSI VPD 0x80 / NVMe Identify), model strings, GPU,
-  memory, dump analysis (`LAB-12`).
+  (VM + laptop). **NIC MAC layer (2026-12-26): `lab/mac-spoof.ps1` (`apply|revert|status`)** —
+  `NetworkAddress` REG_SZ on the adapter class key (`...\Class\{4d36e972-...}\<instance>`,
+  matched by `NetCfgInstanceId == {InterfaceGuid}`) drives the miniport MAC at
+  init; derivation `02` + `sha256("hwidlab/net/v1/" + seed + ":" + orig12lower)[0:5]`
+  uppercase; journal `C:\ProgramData\hwidlab\mac-journal.json` (originals stay local).
+  The Intel Wi-Fi driver hides the `NetworkAddress` advanced property and ignores
+  the value until `Ndi\Params\NetworkAddress` exists; `apply` creates that
+  parameter subkey when missing (`ParamDesc/default/LimitText=12/Optional=1/type=edit/UpperCase=1`).
+  Laptop seed `phase4-net-laptop`: Wi-Fi 2 (Intel AC 9560) `02-F9-E1-A7-99-F1`
+  = `02` + `sha256("hwidlab/net/v1/phase4-net-laptop:185680f81169")[:10]`;
+  Ethernet 2 (Realtek) `02-B7-CA-12-19-C2` =
+  `02` + `sha256("hwidlab/net/v1/phase4-net-laptop:e4e74934997a")[:10]`.
+  `p3-p4apply` baseline vs `p3-diskpatch`: both MAC paths changed (+ volatile
+  IPv4: Wi-Fi DHCP lease, Ethernet APIPA). Revert (`-Action revert`): `p3-p4revert`
+  baseline vs `p3-diskpatch` = 0 diffs (both hardware MACs back, created Wi-Fi
+  param subkey removed). Wi-Fi restart drops a T3 session over Wi-Fi ~10-20 s:
+  run apply/revert detached and read the log after reconnect. Laptop total vs
+  clean baseline: 22 paths (9 SMBIOS + 5 user-mode + 6 disk + 2 MAC). Evidence:
+  `runs/realhw/phase3/p3-p4apply-baseline-before.json`,
+  `p3-p4revert-baseline-before.json`, `p3-diskpatch-baseline-before.json`.
+  Matrix: `LAB-28` (Pass, laptop).
+- **Phase 4 LWF HwidNet (VM-only, negative result):** `lab/driver/HwidNet.c` +
+  `HwidNet.inf` + `build-hwidnet.ps1` + `install-hwidnet.ps1`; NDIS 6.30 LWF
+  (rev2, all sample handlers, clone-and-forward OIDs, synchronous answer for
+  `OID_802_3_CURRENT_ADDRESS`/`PERMANENT_ADDRESS`). Fixed during bring-up:
+  `UniqueName` must equal the `NetCfgInstanceId` GUID (else
+  `NdisFRegisterFilterDriver` 0xC0010005/0xC0000001); INF mirrored on MS
+  `netlwf` (Install for build >=25319 DIRID 13 + Install_NC DIRID 12,
+  `PnpLockdown=1`, `Characteristics=0x40000`, `FilterClass=compression`,
+  `FilterType=2`, `FilterRunType=1`, `StartType=1`, `LoadOrderGroup=NDIS`,
+  `Install.Remove.Services DelService`); never forward the original request via
+  `NdisFOidRequest` (clone it) and do not call `NdisFOidRequestComplete` when
+  returning a synchronous status (double completion -> NDIS bugcheck 0x7C).
+  Works: netcfg rc 0, `InitLog` step=3, service Running, binding enabled,
+  attach spoof_valid=1, OidRequest handler 219 calls / 2 address hits, no
+  crash. Does NOT change the OS-visible MAC (`Get-NetAdapter`,
+  `NetworkInterface.GetPhysicalAddress` still show the original; NDIS caches
+  the adapter MAC) -> superseded by the `NetworkAddress` keyword layer above;
+  `HwidNet` uninstalled from the work VM, not deployed to the laptop, kept in
+  repo as artifact. Matrix: `LAB-29` (Fail/negative, VM).
+- Remaining Phase 4 gaps: raw pass-through disk serials (ATA IDENTIFY / SCSI VPD
+  0x80 / NVMe Identify), model strings, GPU, memory, dump analysis (`LAB-12`),
+  Verifier + 20-cycle runs for HwidDisk, laptop revert drill for HwidDisk,
+  seed unification across layers.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).

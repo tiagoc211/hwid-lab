@@ -297,7 +297,7 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
   Matrix: `LAB-27` (VM + laptop).
 - Not covered yet: raw pass-through serial reads (`IOCTL_ATA_PASS_THROUGH`
   IDENTIFY DEVICE, `IOCTL_SCSI_PASS_THROUGH` INQUIRY VPD 0x80, NVMe Identify),
-  model/vendor strings, NIC MAC (NDIS), GPU, memory; the laptop revert cycle
+  model/vendor strings, GPU, memory; the laptop revert cycle
   (uninstall + reboot) was not run.
 
 ### Current identifier-layer state on the laptop (2026-12-26)
@@ -311,14 +311,19 @@ returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
 - Kernel disk-serial filter (`HwidDisk`, seed `phase4-disk-laptop`): 6 paths
   (2 disks × `disks.serialNumber`, `gpt.serialNumber`,
   `physicalDisks.serialNumber`).
-- NIC MAC (user-mode `NetworkAddress` keyword, Realtek Ethernet only): 1 path
-  (`network.value[1].mac` → `02-8F-EA-83-2D-7A`); the active Intel Wi-Fi
-  adapter does not support that keyword and is unchanged.
-- Total vs the clean laptop baseline: **21 baseline paths**.
-- Not yet covered: Wi-Fi NIC MAC (needs an NDIS lightweight filter), GPU,
-  memory, raw pass-through disk serial reads; ARP is per-boot and off by
-  default in the persistent layer. Undo NIC MAC: remove `NetworkAddress` from
-  the adapter class key + `Restart-NetAdapter`.
+- NIC MAC (`lab/mac-spoof.ps1`, seed `phase4-net-laptop`): 2 paths —
+  `network.value[0].mac` (Wi-Fi 2, Intel AC 9560) → `02-F9-E1-A7-99-F1` and
+  `network.value[1].mac` (Ethernet 2, Realtek) → `02-B7-CA-12-19-C2`. The Intel
+  driver hides the `NetworkAddress` advanced property; the script creates
+  `Ndi\Params\NetworkAddress` on the adapter class key so the driver honours
+  the keyword. Revert (`-Action revert`) restores both hardware MACs (baseline
+  diff 0).
+- Total vs the clean laptop baseline: **22 baseline paths**.
+- Not yet covered: GPU, memory, raw pass-through disk serial reads; ARP is
+  per-boot and off by default in the persistent layer. Undo NIC MAC:
+  `lab/mac-spoof.ps1 -Action revert` (or remove `NetworkAddress` with the
+  parameter subkey if we created it, then `Restart-NetAdapter`); restarting
+  Wi-Fi drops a T3 session carried over Wi-Fi for ~10–20 s.
 - Undo: `hwidctl.exe restore` (user-mode journal) + reboot; remove `HwidDisk`
   from `UpperFilters` with `install-hwiddisk.ps1 -Action uninstall` + reboot;
   `lab/laptop/phase3-realhw.ps1 -Step bootorder -Move after-bootmgr` + reboot

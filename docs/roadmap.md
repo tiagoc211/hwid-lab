@@ -287,8 +287,30 @@ seed in `Services\HwidDisk\Parameters\Seed`.
 - Matrix: `LAB-27` (VM + laptop). Evidence: `runs/phase4/vm-disk-*.json`,
   laptop `runs/realhw/phase3/p3-diskpatch-baseline-before.json`.
 - Still to do: raw pass-through disk serials (ATA IDENTIFY / SCSI VPD 0x80 /
-  NVMe Identify), model strings, NIC MAC (NDIS), GPU, memory; dump analysis
-  (`LAB-12`).
+  NVMe Identify), model strings, GPU, memory; dump analysis (`LAB-12`).
+
+**Progress (2026-12-26) — NIC MAC layer (`lab/mac-spoof.ps1`) and the HwidNet
+LWF negative result.**
+- `lab/mac-spoof.ps1` (`apply|revert|status`, journal
+  `C:\ProgramData\hwidlab\mac-journal.json`): derives `02` +
+  `SHA-256("hwidlab/net/v1/" + seed + ":" + orig12lower)[0:5]` and writes it as
+  the `NetworkAddress` REG_SZ on the adapter class key. Realtek Ethernet already
+  exposes that keyword; the Intel AC 9560 Wi-Fi driver hides
+  `Ndi\Params\NetworkAddress`, so the script creates that parameter definition
+  (ParamDesc/default/LimitText/Optional/type/UpperCase) when missing.
+- Laptop (seed `phase4-net-laptop`): Wi-Fi 2 → `02-F9-E1-A7-99-F1`, Ethernet 2 →
+  `02-B7-CA-12-19-C2`; baseline diff vs pre-MAC = both `network.value[i].mac`
+  paths (+ volatile IPv4); `-Action revert` → baseline diff 0. Total laptop vs
+  clean: 22 paths (9 SMBIOS + 5 user-mode + 6 disk + 2 MAC). Matrix `LAB-28`
+  (Pass, laptop). Evidence `runs/realhw/phase3/p3-p4apply-baseline-before.json`,
+  `p3-p4revert-baseline-before.json`, `p3-diskpatch-baseline-before.json`.
+- `HwidNet` NDIS 6.30 LWF (LAB-29, VM only): fixed registration (UniqueName =
+  NetCfgInstanceId GUID, INF mirrored on the MS netlwf sample), clone-and-forward
+  OID handling and synchronous spoof answer; registers (InitLog step=3),
+  attaches, handles OIDs (219 requests, 2 address hits) without crashing, but
+  `Get-NetAdapter` / IP Helper still report the original MAC (NDIS caches the
+  adapter MAC; LWF OID interception alone does not change it). Uninstalled from
+  the VM, not deployed to the laptop, kept in the repo as an artifact.
 
 ### Phase 5 — Native x64 target
 
