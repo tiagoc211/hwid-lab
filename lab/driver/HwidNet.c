@@ -27,6 +27,24 @@ typedef struct _HWIDNET_CTX {
 static NDIS_HANDLE g_FilterDriverHandle = NULL;
 static char g_Seed[HWIDNET_SEED_MAX] = "hwidnet-default";
 
+/* Temporary diagnostics (written to Parameters\Diag* on attach/detach). */
+static volatile LONG g_DiagAttach = 0;
+static volatile LONG g_DiagDetach = 0;
+static volatile LONG g_DiagOidCount = 0;
+static volatile LONG g_DiagHit = 0;
+static volatile LONG g_DiagClone = 0;
+static volatile ULONG g_DiagLastOid = 0;
+static volatile ULONG g_DiagLastType = 0;
+
+static void HwidNetDiagDword(PCWSTR name, ULONG value)
+{
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"HwidNet\\Parameters", name, REG_DWORD, &value, sizeof(value));
+}
+static void HwidNetDiagBin(PCWSTR name, PVOID data, ULONG len)
+{
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"HwidNet\\Parameters", name, REG_BINARY, data, len);
+}
+
 // ---------------------------------------------------------------------------
 // SHA-256 (compact, byte-oriented)
 // ---------------------------------------------------------------------------
@@ -208,10 +226,16 @@ static NDIS_STATUS HwidNetAttach(NDIS_HANDLE NdisFilterHandle, NDIS_HANDLE Filte
     NdisZeroMemory(ctx, sizeof(*ctx));
     ctx->FilterHandle = NdisFilterHandle;
     ctx->SpoofValid = FALSE;
-    if (AttachParameters->MacAddressLength == 6) {
+    if (AttachParameters->MacAddressLength == 6 && AttachParameters->CurrentMacAddress != NULL) {
         HwidNetDeriveMac(AttachParameters->CurrentMacAddress, ctx->SpoofMac);
         ctx->SpoofValid = TRUE;
+        HwidNetDiagBin(L"DiagOrigMac", AttachParameters->CurrentMacAddress, 6);
+        HwidNetDiagBin(L"DiagSpoofMac", ctx->SpoofMac, 6);
     }
+    HwidNetDiagDword(L"DiagAttachCount", (ULONG)(++g_DiagAttach));
+    HwidNetDiagDword(L"DiagAttachLen", AttachParameters->MacAddressLength);
+    HwidNetDiagDword(L"DiagSpoofValid", ctx->SpoofValid ? 1u : 0u);
+    HwidNetDiagDword(L"DiagAttachIfIndex", AttachParameters->IfIndex);
     NdisZeroMemory(&attrs, sizeof(attrs));
     attrs.Header.Type = NDIS_OBJECT_TYPE_FILTER_ATTRIBUTES;
     attrs.Header.Revision = NDIS_FILTER_ATTRIBUTES_REVISION_1;
@@ -225,6 +249,12 @@ static NDIS_STATUS HwidNetAttach(NDIS_HANDLE NdisFilterHandle, NDIS_HANDLE Filte
 static VOID HwidNetDetach(NDIS_HANDLE FilterModuleContext)
 {
     PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    HwidNetDiagDword(L"DiagDetachCount", (ULONG)(++g_DiagDetach));
+    HwidNetDiagDword(L"DiagOidCount", (ULONG)g_DiagOidCount);
+    HwidNetDiagDword(L"DiagHit", (ULONG)g_DiagHit);
+    HwidNetDiagDword(L"DiagClone", (ULONG)g_DiagClone);
+    HwidNetDiagDword(L"DiagLastOid", (ULONG)g_DiagLastOid);
+    HwidNetDiagDword(L"DiagLastType", (ULONG)g_DiagLastType);
     if (ctx != NULL) {
         NdisFreeMemory(ctx, sizeof(HWIDNET_CTX), 0);
     }
@@ -270,9 +300,22 @@ static VOID HwidNetReturnNbl(NDIS_HANDLE FilterModuleContext, PNET_BUFFER_LIST N
     NdisFReturnNetBufferLists(ctx->FilterHandle, NetBufferLists, ReturnFlags);
 }
 
+static VOID HwidNetOidRequestComplete(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest, NDIS_STATUS Status);
+
+/* Clone-and-forward (same pattern as the Microsoft netlwf sample): non-intercepted
+ * requests are cloned, the clone is forwarded with NdisFOidRequest, and when the
+ * clone completes we copy the result fields back to the original request, free the
+ * clone and complete the original. */
 static NDIS_STATUS HwidNetOidRequest(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest)
 {
     PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    PNDIS_OID_REQUEST clone = NULL;
+    NDIS_STATUS status;
+
+    g_DiagOidCount++;
+    g_DiagLastOid = OidRequest->DATA.QUERY_INFORMATION.Oid;
+    g_DiagLastType = (ULONG)OidRequest->RequestType;
+    if (g_DiagOidCount > 4000) { g_DiagOidCount = 0; } /* keep counter small */
 
     if (ctx->SpoofValid && OidRequest->RequestType == NdisRequestQueryInformation &&
         (OidRequest->DATA.QUERY_INFORMATION.Oid == OID_802_3_CURRENT_ADDRESS ||
@@ -281,17 +324,69 @@ static NDIS_STATUS HwidNetOidRequest(NDIS_HANDLE FilterModuleContext, PNDIS_OID_
             NdisMoveMemory(OidRequest->DATA.QUERY_INFORMATION.InformationBuffer, ctx->SpoofMac, 6);
             OidRequest->DATA.QUERY_INFORMATION.BytesWritten = 6;
             OidRequest->DATA.QUERY_INFORMATION.BytesNeeded = 6;
-            NdisFOidRequestComplete(ctx->FilterHandle, OidRequest, NDIS_STATUS_SUCCESS);
+            g_DiagHit++;
+            /* Answer synchronously: NDIS completes the request upward when we return a
+             * non-PENDING status. Do NOT call NdisFOidRequestComplete here (that would
+             * double-complete the request and trip an NDIS refcount imbalance). */
             return NDIS_STATUS_SUCCESS;
         }
     }
-    return NdisFOidRequest(ctx->FilterHandle, OidRequest);
+
+    status = NdisAllocateCloneOidRequest(ctx->FilterHandle, OidRequest, 'tnwH', &clone);
+    if (status != NDIS_STATUS_SUCCESS) {
+        switch (OidRequest->RequestType) {
+        case NdisRequestSetInformation:
+            OidRequest->DATA.SET_INFORMATION.BytesRead = 0;
+            OidRequest->DATA.SET_INFORMATION.BytesNeeded = 0;
+            break;
+        default:
+            OidRequest->DATA.QUERY_INFORMATION.BytesWritten = 0;
+            OidRequest->DATA.QUERY_INFORMATION.BytesNeeded = 0;
+            break;
+        }
+        return status;
+    }
+    g_DiagClone++;
+    *(PNDIS_OID_REQUEST *)&clone->SourceReserved[0] = OidRequest;
+    clone->RequestId = OidRequest->RequestId;
+    status = NdisFOidRequest(ctx->FilterHandle, clone);
+    if (status != NDIS_STATUS_PENDING) {
+        HwidNetOidRequestComplete(ctx, clone, status);
+    }
+    return NDIS_STATUS_PENDING;
 }
 
 static VOID HwidNetOidRequestComplete(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest, NDIS_STATUS Status)
 {
     PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
-    NdisFOidRequestComplete(ctx->FilterHandle, OidRequest, Status);
+    PNDIS_OID_REQUEST original = *(PNDIS_OID_REQUEST *)&OidRequest->SourceReserved[0];
+
+    if (original == NULL) {
+        /* Not one of our clones (e.g. a request our filter originated). */
+        NdisFOidRequestComplete(ctx->FilterHandle, OidRequest, Status);
+        return;
+    }
+    switch (OidRequest->RequestType) {
+    case NdisRequestMethod:
+        original->DATA.METHOD_INFORMATION.OutputBufferLength = OidRequest->DATA.METHOD_INFORMATION.OutputBufferLength;
+        original->DATA.METHOD_INFORMATION.BytesRead = OidRequest->DATA.METHOD_INFORMATION.BytesRead;
+        original->DATA.METHOD_INFORMATION.BytesNeeded = OidRequest->DATA.METHOD_INFORMATION.BytesNeeded;
+        original->DATA.METHOD_INFORMATION.BytesWritten = OidRequest->DATA.METHOD_INFORMATION.BytesWritten;
+        break;
+    case NdisRequestSetInformation:
+        original->DATA.SET_INFORMATION.BytesRead = OidRequest->DATA.SET_INFORMATION.BytesRead;
+        original->DATA.SET_INFORMATION.BytesNeeded = OidRequest->DATA.SET_INFORMATION.BytesNeeded;
+        break;
+    case NdisRequestQueryInformation:
+    case NdisRequestQueryStatistics:
+    default:
+        original->DATA.QUERY_INFORMATION.BytesWritten = OidRequest->DATA.QUERY_INFORMATION.BytesWritten;
+        original->DATA.QUERY_INFORMATION.BytesNeeded = OidRequest->DATA.QUERY_INFORMATION.BytesNeeded;
+        break;
+    }
+    *(PNDIS_OID_REQUEST *)&OidRequest->SourceReserved[0] = NULL;
+    NdisFreeCloneOidRequest(ctx->FilterHandle, OidRequest);
+    NdisFOidRequestComplete(ctx->FilterHandle, original, Status);
 }
 
 static VOID HwidNetCancelOidRequest(NDIS_HANDLE FilterModuleContext, PVOID RequestId)
@@ -346,7 +441,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     NDIS_FILTER_DRIVER_CHARACTERISTICS ch;
     NDIS_STRING friendly = NDIS_STRING_CONST("HWID Lab Net Filter");
-    NDIS_STRING unique = NDIS_STRING_CONST("HWID Lab Net Filter");
+    NDIS_STRING unique = NDIS_STRING_CONST("{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"); /* must equal INF NetCfgInstanceId */
     NDIS_STRING service = NDIS_STRING_CONST("HwidNet");
     NDIS_STATUS status;
 
@@ -357,9 +452,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NdisZeroMemory(&ch, sizeof(ch));
     ch.Header.Type = NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS;
     ch.Header.Revision = (UCHAR)2; /* NDIS_FILTER_CHARACTERISTICS_REVISION_2 */
-    ch.Header.Size = sizeof(NDIS_FILTER_DRIVER_CHARACTERISTICS);
+    ch.Header.Size = NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_2; /* NDIS 6.30 rev2 contract */
     ch.MajorNdisVersion = 6;
-    ch.MinorNdisVersion = NDIS_FILTER_MINOR_VERSION;
+    ch.MinorNdisVersion = 30; /* NDIS 6.30 - pairs with REVISION_2 + REVISION_2 size */
     ch.MajorDriverVersion = 1;
     ch.MinorDriverVersion = 0;
     ch.Flags = 0;

@@ -1,67 +1,104 @@
 ; HwidNet.inf - NDIS 6 lightweight filter (HwidNet.sys) for hwid-lab Phase 4.
 ; Install with: netcfg.exe -v -l HwidNet.inf -c s -i HWID_HwidNet
 ; (lab/driver/install-hwidnet.ps1 does this from C:\ProgramData\hwidlab\driver\hwidnet-pkg)
+; Structure mirrors the Microsoft netlwf sample INF (Install for builds >= 25319
+; using DIRID 13, Install_NC for older builds using DIRID 12).
 
 [Version]
 Signature   = "$Windows NT$"
 Class       = NetService
 ClassGUID   = {4D36E974-E325-11CE-BFC1-08002BE10318}
-Provider    = %Provider%
-DriverVer   = 12/26/2026,1.0.0.0
 CatalogFile = HwidNet.cat
+PnpLockdown = 1
+Provider    = %Provider%
+DriverVer   = 12/26/2026,1.0.0.7
 
 [Manufacturer]
-%Provider% = HwidLab, NTarm64, NTamd64
+%Provider% = HwidLab, NTarm64, NTarm64.10.0...25319, NTamd64, NTamd64.10.0...25319
+
+[HwidLab.NTarm64.10.0...25319]
+%HwidNet_Desc% = Install, HWID_HwidNet
 
 [HwidLab.NTarm64]
+%HwidNet_Desc% = Install_NC, HWID_HwidNet
+
+[HwidLab.NTamd64.10.0...25319]
 %HwidNet_Desc% = Install, HWID_HwidNet
 
 [HwidLab.NTamd64]
-%HwidNet_Desc% = Install, HWID_HwidNet
+%HwidNet_Desc% = Install_NC, HWID_HwidNet
+
+[Install]
+AddReg           = HwidNet_Ndi
+Characteristics  = 0x40000   ; NCF_LW_FILTER
+NetCfgInstanceId = "{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"
+CopyFiles        = HwidNet.copyfiles.sys
+
+[Install_NC]
+AddReg           = HwidNet_Ndi
+Characteristics  = 0x40000   ; NCF_LW_FILTER
+NetCfgInstanceId = "{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"
+CopyFiles        = HwidNet_nc.copyfiles.sys
 
 [SourceDisksNames]
-1 = %DiskName%,,,""
+1 = %DiskName%,,,
 
 [SourceDisksFiles]
 HwidNet.sys = 1
 
 [DestinationDirs]
-HwidNet_CopyFiles = 12
+HwidNet.copyfiles.sys    = 13
+HwidNet_nc.copyfiles.sys = 12
 
-[Install]
-AddReg          = HwidNet_Install_Ndi
-CopyFiles       = HwidNet_CopyFiles
-Characteristics = 0x40000   ; NCF_LW_FILTER
-NetCfgInstanceId = "{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"
+[HwidNet.copyfiles.sys]
+HwidNet.sys,,,2
 
-[HwidNet_CopyFiles]
-HwidNet.sys
+[HwidNet_nc.copyfiles.sys]
+HwidNet.sys,,,2
 
-[HwidNet_Install_Ndi]
-HKR, Ndi, Service,, "HwidNet"
+[HwidNet_Ndi]
+HKR, Ndi, Service,,"HwidNet"
 HKR, Ndi, CoServices, 0x00010000, "HwidNet"
-HKR, Ndi, HelpText,, "@%SystemRoot%\System32\drivers\HwidNet.sys,-1000"
+HKR, Ndi, HelpText,, %HwidNet_HelpText%
 HKR, Ndi, FilterClass,, compression
-HKR, Ndi, FilterType, 0x00010001, 2
-HKR, Ndi, FilterRunType, 0x00010001, 1
-HKR, Ndi\Interfaces, UpperRange,, "noupper"
-HKR, Ndi\Interfaces, LowerRange,, "nolower"
-; FilterMediaTypes omitted -> binds to all media types (ethernet, wlan, ...)
-HKR, Ndi, UnbindOnDetach, 0x00010001, 0
+HKR, Ndi, FilterType, 0x00010001, 2       ; modifying filter
+HKR, Ndi, FilterRunType, 0x00010001, 1    ; mandatory filter
+HKR, Ndi\Interfaces, UpperRange,,"noupper"
+HKR, Ndi\Interfaces, LowerRange,,"nolower"
+HKR, Ndi\Interfaces, FilterMediaTypes,,"ethernet, wan, ppip"
 
 [Install.Services]
-AddService = HwidNet, 0x00000002, HwidNet_ServiceInstall
+AddService = HwidNet,,HwidNet_Service_Inst
 
-
-[HwidNet_ServiceInstall]
+[HwidNet_Service_Inst]
 DisplayName    = %HwidNet_Desc%
-ServiceType    = 1
-StartType      = 1
-ErrorControl   = 1
+ServiceType    = 1             ; SERVICE_KERNEL_DRIVER
+StartType      = 1             ; SERVICE_SYSTEM_START
+ErrorControl   = 1             ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\HwidNet.sys
+LoadOrderGroup = NDIS
+Description    = %HwidNet_Desc%
+
+[Install_NC.Services]
+AddService = HwidNet,,HwidNet_NC_Service_Inst
+
+[HwidNet_NC_Service_Inst]
+DisplayName    = %HwidNet_Desc%
+ServiceType    = 1             ; SERVICE_KERNEL_DRIVER
+StartType      = 1             ; SERVICE_SYSTEM_START
+ErrorControl   = 1             ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %12%\HwidNet.sys
 LoadOrderGroup = NDIS
+Description    = %HwidNet_Desc%
+
+[Install.Remove.Services]
+DelService = HwidNet,0x200 ; SPSVCINST_STOPSERVICE
+
+[Install_NC.Remove.Services]
+DelService = HwidNet,0x200 ; SPSVCINST_STOPSERVICE
 
 [Strings]
-Provider = "HWID Lab"
-HwidNet_Desc = "HWID Lab Network Filter"
-DiskName = "HWID Lab Net Filter Install Disk"
+Provider        = "HWID Lab"
+HwidNet_Desc    = "HWID Lab Network Filter"
+HwidNet_HelpText = "HWID Lab Network Filter"
+DiskName        = "HWID Lab Net Filter Install Disk"
