@@ -145,6 +145,14 @@ static void HwidNetReadSeed(VOID)
     DbgPrint("[HwidNet] seed loaded (len=%u)\n", l);
 }
 
+static void HwidNetInitLog(ULONG step, NTSTATUS status)
+{
+    ULONG v[2];
+    v[0] = step;
+    v[1] = (ULONG)status;
+    RtlWriteRegistryValue(RTL_REGISTRY_SERVICES, L"HwidNet\\Parameters", L"InitLog", REG_BINARY, v, sizeof(v));
+}
+
 // ---------------------------------------------------------------------------
 // Derivation
 // ---------------------------------------------------------------------------
@@ -305,11 +313,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     UNREFERENCED_PARAMETER(RegistryPath);
     HwidNetReadSeed();
+    HwidNetInitLog(1, 0);
 
     NdisZeroMemory(&ch, sizeof(ch));
     ch.Header.Type = NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS;
-    ch.Header.Revision = (UCHAR)1; /* NDIS_FILTER_DRIVER_CHARACTERISTICS_REVISION_1 */
-    ch.Header.Size = NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_1;
+    ch.Header.Revision = (UCHAR)3; /* NDIS_FILTER_DRIVER_CHARACTERISTICS_REVISION_3 (NDIS 6.80+ headers) */
+    ch.Header.Size = NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_3;
     ch.MajorNdisVersion = 6;
     ch.MinorNdisVersion = 84;
     ch.MajorDriverVersion = 1;
@@ -332,8 +341,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ch.CancelOidRequestHandler = HwidNetCancelOidRequest;
 
     status = NdisFRegisterFilterDriver(DriverObject, NULL, &ch, &g_FilterDriverHandle);
+    HwidNetInitLog(2, (NTSTATUS)status);
     if (status != NDIS_STATUS_SUCCESS) {
         return STATUS_UNSUCCESSFUL;
     }
+    HwidNetInitLog(3, 0);
     return STATUS_SUCCESS;
 }
