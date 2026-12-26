@@ -7,9 +7,14 @@
 //   registry  HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid
 //             HKLM\SYSTEM\CurrentControlSet\Control\IDConfigDB\Hardware Profiles\*\HwProfileGuid
 //             HKLM\SOFTWARE\Microsoft\SQMClient\MachineId               (telemetry id)
-//   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of C:,
-//             patched through \\.\C: (full 512-byte sector write, flushed);
-//             the mounted filesystem shows it after the next reboot.
+//   gpu       display-class PnP device instances (Enum\PCI\* with ClassGUID
+//             {4d36e968-...}): DeviceDesc and Mfg -> derived tokens (changes
+//             Win32_VideoController Name / AdapterCompatibility).
+//             DriverVersion/DriverDate/VideoProcessor/PNPDeviceID stay.
+//   volume    NTFS boot-sector serial (8 bytes at offset 0x48) of every fixed
+//             NTFS volume (all drive letters: C:, D:, E:, ...), patched through
+//             \\.\X: (full 512-byte sector write, flushed); the mounted
+//             filesystem shows it after the next reboot.
 //   arp       flush the IPv4 neighbor cache and add a static spoofed neighbor
 //             entry for the default gateway on the active virtual NIC.
 //             Neighbor cache state is volatile: a reboot clears it.
@@ -19,7 +24,7 @@
 // rolls itself back).  `vmctl reset` discards the whole clone instead.
 //
 // Commands:
-//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-arp]
+//   apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-arp]
 //   restore
 //   status [--json]
 //   selftest
@@ -909,6 +914,29 @@ struct VolumeChange {
     Bytes newSerial;
 };
 
+// Fixed NTFS volumes by drive letter (C:, D:, E:, ...), sorted.
+std::vector<std::wstring> EnumerateFixedNtfsDrives() {
+    std::vector<std::wstring> out;
+    wchar_t buf[512] = {};
+    DWORD n = GetLogicalDriveStringsW(static_cast<DWORD>(std::size(buf) - 1), buf);
+    if (n == 0 || n >= std::size(buf)) return out;
+    for (const wchar_t* p = buf; *p != 0; p += std::wcslen(p) + 1) {
+        const std::wstring root(p);
+        if (root.size() < 2) continue;
+        if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
+        wchar_t fsName[32] = {};
+        if (!GetVolumeInformationW(root.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsName,
+                                   static_cast<DWORD>(std::size(fsName)))) {
+            continue;
+        }
+        if (_wcsicmp(fsName, L"NTFS") != 0) continue;
+        out.push_back(root.substr(0, 2));
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 struct ArpChange {
     bool enabled = false;
     uint32_t ifIndex = 0;
@@ -919,15 +947,28 @@ struct ArpChange {
     Mac6 newMac{};
 };
 
+const std::wstring kEnumPciKey = L"SYSTEM\\CurrentControlSet\\Enum\\PCI";
+const std::wstring kDisplayClassGuid = L"{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+std::string CrockfordToken(const std::string& seed, const std::string& domain) {
+    static const char kAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    Bytes raw = Derive(seed, domain, 12);
+    std::string out;
+    out.reserve(raw.size());
+    for (uint8_t b : raw) out.push_back(kAlphabet[b & 31]);
+    return out;
+}
+
 struct Plan {
     std::vector<RegChange> regs;
-    VolumeChange volume;
+    std::vector<VolumeChange> volumes;
     ArpChange arp;
 };
 
 struct ApplyOptions {
     bool skipRegistry = false;
     bool skipVolume = false;
+    bool skipGpu = false;
     bool skipArp = false;
     std::wstring seed;
     bool seedGiven = false;
@@ -975,18 +1016,47 @@ Plan BuildPlan(const ApplyOptions& options, const std::wstring& seed) {
         }
     }
 
+    if (!options.skipGpu) {
+        for (const std::wstring& dev : RegEnumSubkeys(kEnumPciKey)) {
+            const std::wstring devKey = kEnumPciKey + L"\\" + dev;
+            for (const std::wstring& inst : RegEnumSubkeys(devKey)) {
+                const std::wstring instKey = devKey + L"\\" + inst;
+                RegValue cls = RegQueryValue(instKey, L"ClassGUID");
+                if (!cls.exists || cls.type != REG_SZ) continue;
+                if (_wcsicmp(RegStringFromBytes(cls.data).c_str(), kDisplayClassGuid.c_str()) != 0) continue;
+                RegValue desc = RegQueryValue(instKey, L"DeviceDesc");
+                if (desc.exists && desc.type == REG_SZ) {
+                    const std::string orig = WideToUtf8(RegStringFromBytes(desc.data));
+                    AddRegPlan(plan, instKey, L"DeviceDesc", CrockfordToken(seedUtf8, "gpu-desc:" + orig));
+                }
+                RegValue mfg = RegQueryValue(instKey, L"Mfg");
+                if (mfg.exists && mfg.type == REG_SZ) {
+                    const std::string orig = WideToUtf8(RegStringFromBytes(mfg.data));
+                    AddRegPlan(plan, instKey, L"Mfg", CrockfordToken(seedUtf8, "gpu-mfg:" + orig));
+                }
+            }
+        }
+    }
+
     if (!options.skipVolume) {
-        plan.volume.enabled = true;
-        plan.volume.drive = L"C:";
-        plan.volume.oldSector = ReadVolumeSector(plan.volume.drive);
-        CheckNtfsBootSector(plan.volume.oldSector, plan.volume.drive);
-        plan.volume.oldSerial.assign(plan.volume.oldSector.begin() + static_cast<std::ptrdiff_t>(kSerialOffset),
-                                     plan.volume.oldSector.begin() +
-                                         static_cast<std::ptrdiff_t>(kSerialOffset + kSerialLen));
-        plan.volume.newSerial = DeriveSerial(seedUtf8, WideToUtf8(plan.volume.drive));
-        if (plan.volume.newSerial == plan.volume.oldSerial) {
-            plan.volume.newSerial[0] = static_cast<uint8_t>(plan.volume.newSerial[0] ^ 0x5A);
-            if (plan.volume.newSerial[0] == 0) plan.volume.newSerial[0] = 1;
+        for (const std::wstring& drive : EnumerateFixedNtfsDrives()) {
+            VolumeChange vc;
+            vc.enabled = true;
+            vc.drive = drive;
+            vc.oldSector = ReadVolumeSector(drive);
+            CheckNtfsBootSector(vc.oldSector, drive);
+            vc.oldSerial.assign(vc.oldSector.begin() + static_cast<std::ptrdiff_t>(kSerialOffset),
+                                vc.oldSector.begin() +
+                                    static_cast<std::ptrdiff_t>(kSerialOffset + kSerialLen));
+            vc.newSerial = DeriveSerial(seedUtf8, WideToUtf8(drive));
+            if (vc.newSerial == vc.oldSerial) {
+                vc.newSerial[0] = static_cast<uint8_t>(vc.newSerial[0] ^ 0x5A);
+                if (vc.newSerial[0] == 0) vc.newSerial[0] = 1;
+            }
+            plan.volumes.push_back(std::move(vc));
+        }
+        if (plan.volumes.empty()) {
+            throw AppError("no fixed NTFS volumes found (volume layer cannot be planned)", 1);
         }
     }
 
@@ -1018,13 +1088,14 @@ std::vector<JournalRec> PlanToRecords(const Plan& plan) {
         rec.data = change.old.data;
         recs.push_back(std::move(rec));
     }
-    if (plan.volume.enabled) {
+    for (const VolumeChange& volume : plan.volumes) {
+        if (!volume.enabled) continue;
         JournalRec rec;
         rec.kind = RecKind::Volume;
-        rec.a = plan.volume.drive;
+        rec.a = volume.drive;
         rec.b = std::to_wstring(kSerialOffset);
         rec.c = std::to_wstring(kSerialLen);
-        rec.data = plan.volume.oldSerial;
+        rec.data = volume.oldSerial;
         recs.push_back(std::move(rec));
     }
     if (plan.arp.enabled) {
@@ -1108,8 +1179,8 @@ int CmdApply(const ApplyOptions& options) {
                            ": run `HwidCtl.exe restore` first, or rebuild the work VM with vmctl reset",
                        3);
     }
-    if (options.skipRegistry && options.skipVolume && options.skipArp) {
-        throw AppError("all layers skipped (--skip-registry --skip-volume --skip-arp); nothing to do", 2);
+    if (options.skipRegistry && options.skipVolume && options.skipGpu && options.skipArp) {
+        throw AppError("all layers skipped (--skip-registry --skip-volume --skip-gpu --skip-arp); nothing to do", 2);
     }
     const std::wstring seed = options.seedGiven ? options.seed : RandomSeed();
     Plan plan = BuildPlan(options, seed);
@@ -1152,10 +1223,11 @@ int CmdApply(const ApplyOptions& options) {
                   DisplayRegValue(change.old) + L" -> " + RegStringFromBytes(change.newData));
             tick();
         }
-        if (plan.volume.enabled) {
-            PatchVolumeSerial(plan.volume.drive, plan.volume.newSerial);
-            Print(L"volume: " + plan.volume.drive + L" VBR serial 0x" + FormatSerial64(plan.volume.oldSerial) +
-                  L" -> 0x" + FormatSerial64(plan.volume.newSerial) + L" (takes effect after reboot)");
+        for (const VolumeChange& volume : plan.volumes) {
+            if (!volume.enabled) continue;
+            PatchVolumeSerial(volume.drive, volume.newSerial);
+            Print(L"volume: " + volume.drive + L" VBR serial 0x" + FormatSerial64(volume.oldSerial) +
+                  L" -> 0x" + FormatSerial64(volume.newSerial) + L" (takes effect after reboot)");
             tick();
         }
         if (plan.arp.enabled) {
@@ -1192,6 +1264,7 @@ int CmdApply(const ApplyOptions& options) {
     Print(L"seed: " + seed);
     if (options.skipRegistry) Print(L"skipped: registry");
     if (options.skipVolume) Print(L"skipped: volume");
+    if (options.skipGpu) Print(L"skipped: gpu");
     if (options.skipArp) Print(L"skipped: arp");
     Print(L"apply ok");
     return 0;
@@ -1596,9 +1669,10 @@ void PrintHelp() {
     Print(L"HwidCtl " + std::wstring(kVersion) + L" - hwid-lab Phase 2 user-mode identifier layer");
     Print(L"");
     Print(L"usage:");
-    Print(L"  HwidCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-arp]");
+    Print(L"  HwidCtl.exe apply [--seed TEXT] [--skip-registry] [--skip-volume] [--skip-gpu] [--skip-arp]");
     Print(L"      Journal original values, then set MachineGuid, hardware profile GUID(s),");
-    Print(L"      SQMClient MachineId, the C: NTFS boot-sector serial and the default");
+    Print(L"      SQMClient MachineId, display DeviceDesc/Mfg, every fixed NTFS volume's");
+    Print(L"      boot-sector serial and the default");
     Print(L"      gateway's ARP neighbor to values derived from the seed. Without --seed");
     Print(L"      a random 16-byte hex seed is generated. Volume serial shows after reboot.");
     Print(L"  HwidCtl.exe restore");
@@ -1647,6 +1721,8 @@ int wmain(int argc, wchar_t** argv) {
                     options.skipRegistry = true;
                 } else if (arg == L"--skip-volume") {
                     options.skipVolume = true;
+                } else if (arg == L"--skip-gpu") {
+                    options.skipGpu = true;
                 } else if (arg == L"--skip-arp") {
                     options.skipArp = true;
                 } else {
