@@ -214,6 +214,144 @@ public static class DiskProbe
         finally { Marshal.FreeHGlobal(p); }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct SCSI_PASS_THROUGH
+    {
+        public ushort Length;
+        public byte ScsiStatus, PathId, TargetId, Lun, CdbLength, SenseInfoLength, DataIn;
+        public uint DataTransferLength;
+        public uint TimeOutValue;
+        public UIntPtr DataBufferOffset;
+        public uint SenseInfoOffset;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public byte[] Cdb;
+    }
+
+    public static string InquiryBuffered(IntPtr h)
+    {
+        int sz = Marshal.SizeOf(typeof(SCSI_PASS_THROUGH));
+        int alloc = 255;
+        byte[] buf = new byte[sz + alloc];
+        SCSI_PASS_THROUGH s = new SCSI_PASS_THROUGH();
+        s.Length = (ushort)sz;
+        s.CdbLength = 6;
+        s.DataIn = 1;
+        s.DataTransferLength = (uint)alloc;
+        s.TimeOutValue = 10;
+        s.DataBufferOffset = (UIntPtr)(uint)sz;
+        s.Cdb = new byte[16];
+        s.Cdb[0] = 0x12; s.Cdb[1] = 1; s.Cdb[2] = 0x80; s.Cdb[3] = 0; s.Cdb[4] = (byte)alloc; s.Cdb[5] = 0;
+        IntPtr q = Marshal.AllocHGlobal(sz);
+        try
+        {
+            Marshal.StructureToPtr(s, q, false);
+            Marshal.Copy(q, buf, 0, sz);
+            int ret = 0;
+            bool ok = DeviceIoControl(h, 0x0004D004, buf, buf.Length, buf, buf.Length, out ret, IntPtr.Zero);
+            if (!ok) return "buffered inquiry err=" + Marshal.GetLastWin32Error();
+            int len = (buf[sz + 2] << 8) | buf[sz + 3];
+            if (len > alloc) len = alloc;
+            return "buffered vpd80 len=" + len + " [" + Encoding.ASCII.GetString(buf, sz + 4, len) + "]";
+        }
+        finally { Marshal.FreeHGlobal(q); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ATA_PASS_THROUGH_EX
+    {
+        public ushort Length;
+        public ushort AtaFlags;
+        public byte PathId, TargetId, Lun, ReservedAsUchar;
+        public uint DataTransferLength;
+        public uint TimeOutValue;
+        public uint ReservedAsUlong;
+        public UIntPtr DataBufferOffset;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public byte[] PreviousTaskFile;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public byte[] CurrentTaskFile;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ATA_PASS_THROUGH_DIRECT
+    {
+        public ushort Length;
+        public ushort AtaFlags;
+        public byte PathId, TargetId, Lun, ReservedAsUchar;
+        public uint DataTransferLength;
+        public uint TimeOutValue;
+        public uint ReservedAsUlong;
+        public IntPtr DataBuffer;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public byte[] PreviousTaskFile;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)] public byte[] CurrentTaskFile;
+    }
+
+    public static string AtaIdentify(IntPtr h)
+    {
+        StringBuilder sb = new StringBuilder();
+        // non-direct
+        int sz = Marshal.SizeOf(typeof(ATA_PASS_THROUGH_EX));
+        int alloc = 512;
+        byte[] buf = new byte[sz + alloc];
+        ATA_PASS_THROUGH_EX a = new ATA_PASS_THROUGH_EX();
+        a.Length = (ushort)sz;
+        a.AtaFlags = 0x02; // DATA_IN
+        a.DataTransferLength = (uint)alloc;
+        a.TimeOutValue = 10;
+        a.DataBufferOffset = (UIntPtr)(uint)sz;
+        a.PreviousTaskFile = new byte[8];
+        a.CurrentTaskFile = new byte[8];
+        a.CurrentTaskFile[6] = 0xEC;
+        IntPtr q = Marshal.AllocHGlobal(sz);
+        try
+        {
+            Marshal.StructureToPtr(a, q, false);
+            Marshal.Copy(q, buf, 0, sz);
+            int ret = 0;
+            bool ok = DeviceIoControl(h, 0x0004D02C, buf, buf.Length, buf, buf.Length, out ret, IntPtr.Zero);
+            if (!ok) sb.AppendLine("ata buffered err=" + Marshal.GetLastWin32Error());
+            else sb.AppendLine("ata buffered " + AtaParse(buf, sz));
+        }
+        finally { Marshal.FreeHGlobal(q); }
+        // direct
+        int sz2 = Marshal.SizeOf(typeof(ATA_PASS_THROUGH_DIRECT));
+        ATA_PASS_THROUGH_DIRECT d = new ATA_PASS_THROUGH_DIRECT();
+        d.Length = (ushort)sz2;
+        d.AtaFlags = 0x02;
+        d.DataTransferLength = 512;
+        d.TimeOutValue = 10;
+        d.PreviousTaskFile = new byte[8];
+        d.CurrentTaskFile = new byte[8];
+        d.CurrentTaskFile[6] = 0xEC;
+        IntPtr p = Marshal.AllocHGlobal(512);
+        IntPtr q2 = Marshal.AllocHGlobal(sz2);
+        try
+        {
+            d.DataBuffer = p;
+            Marshal.StructureToPtr(d, q2, false);
+            byte[] inb = new byte[sz2]; byte[] outb = new byte[sz2];
+            Marshal.Copy(q2, inb, 0, sz2);
+            int ret = 0;
+            bool ok = DeviceIoControl(h, 0x0004D030, inb, sz2, outb, sz2, out ret, IntPtr.Zero);
+            if (!ok) sb.AppendLine("ata direct err=" + Marshal.GetLastWin32Error());
+            else
+            {
+                byte[] data = new byte[512];
+                Marshal.Copy(p, data, 0, 512);
+                sb.AppendLine("ata direct " + AtaParse(data, 0));
+            }
+        }
+        finally { Marshal.FreeHGlobal(q2); Marshal.FreeHGlobal(p); }
+        return sb.ToString();
+    }
+
+    static string AtaParse(byte[] b, int off)
+    {
+        Func<int, int, string> s = (o, n) =>
+        {
+            StringBuilder t = new StringBuilder();
+            for (int k = 0; k + 1 < n; k += 2) { t.Append((char)b[off + o + k + 1]); t.Append((char)b[off + o + k]); }
+            return t.ToString().Trim();
+        };
+        return "serial=[" + s(20, 20) + "] fw=[" + s(46, 8) + "] model=[" + s(54, 40) + "]";
+    }
+
     public static string Inquiry(IntPtr h)
     {
         StringBuilder sb = new StringBuilder();
@@ -252,4 +390,6 @@ try {
         Write-Output "== protocol-specific adapter"; Write-Output ([DiskProbe]::ProtocolSpecific($h, 49))
     }
     if ($Section -eq 'all' -or $Section -eq 'scsi') { Write-Output "== scsi inquiry"; Write-Output ([DiskProbe]::Inquiry($h)) }
+    if ($Section -eq 'all' -or $Section -eq 'scsi-buf') { Write-Output "== scsi inquiry (buffered)"; Write-Output ([DiskProbe]::InquiryBuffered($h)) }
+    if ($Section -eq 'all' -or $Section -eq 'ata') { Write-Output "== ata identify"; Write-Output ([DiskProbe]::AtaIdentify($h)) }
 } finally { [DiskProbe]::Close($h) }
