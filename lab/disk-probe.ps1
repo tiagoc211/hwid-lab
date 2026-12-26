@@ -96,6 +96,22 @@ public static class DiskProbe
         return sb.ToString();
     }
 
+    public static string DeviceIdProperty(IntPtr h)
+    {
+        byte[] b = Query(h, 2, 0, null, 4096);
+        if (b == null) return "err=" + Marshal.GetLastWin32Error();
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine("bytes=" + b.Length + " ver=" + U32(b, 0) + " size=" + U32(b, 4) + " count=" + U32(b, 8));
+        sb.Append(AsciiRuns(b, Math.Min(b.Length, 512)));
+        for (int o = 0; o < Math.Min(b.Length, 0x80); o += 16)
+        {
+            sb.Append(o.ToString("X4") + ": ");
+            for (int k = 0; k < 16 && o + k < b.Length; k++) sb.Append(b[o + k].ToString("X2") + " ");
+            sb.AppendLine();
+        }
+        return sb.ToString();
+    }
+
     public static string UniqueId(IntPtr h)
     {
         byte[] b = Query(h, 3, 0, null, 4096);
@@ -385,6 +401,7 @@ if ($h -eq [IntPtr]::Zero -or $h -eq [IntPtr](-1)) { Write-Output ("open_failed=
 try {
     if ($Section -eq 'all' -or $Section -eq 'dev') { Write-Output "== device"; Write-Output ([DiskProbe]::DeviceProperty($h)) }
     if ($Section -eq 'all' -or $Section -eq 'uid') { Write-Output "== uniqueid"; Write-Output ([DiskProbe]::UniqueId($h)) }
+    if ($Section -eq 'all' -or $Section -eq 'devid') { Write-Output "== deviceid"; Write-Output ([DiskProbe]::DeviceIdProperty($h)) }
     if ($Section -eq 'all' -or $Section -eq 'nvme') {
         Write-Output "== protocol-specific device"; Write-Output ([DiskProbe]::ProtocolSpecific($h, 50))
         Write-Output "== protocol-specific adapter"; Write-Output ([DiskProbe]::ProtocolSpecific($h, 49))

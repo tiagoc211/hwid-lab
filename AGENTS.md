@@ -401,12 +401,13 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-29`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-33`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
   UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
   `LAB-27` Phase 4 disk-serial filter, `LAB-28` NIC MAC NetworkAddress
   keyword + parameter exposure, laptop Pass, `LAB-29` HwidNet LWF VM-only
-  negative result). `LAB-16..LAB-19`, `LAB-07`,
+  negative result, `LAB-30` HwidDisk v2/v5 VM, `LAB-31` HwidDisk v2/v5 laptop,
+  `LAB-32` HwidCtl volumes + GPU laptop, `LAB-33` unified master seed). `LAB-16..LAB-19`, `LAB-07`,
   `LAB-21..LAB-23`, `LAB-26`, `LAB-09`, `LAB-27` also have second rows targeted
   `Dedicated x64 laptop`.
   Keep the header exactly. Fill `Result` with `Pass`, `Partial`, `Fail`,
@@ -558,7 +559,8 @@ Rules for VM experiments:
   baseline vs `p3-diskpatch` = 0 diffs (both hardware MACs back, created Wi-Fi
   param subkey removed). Wi-Fi restart drops a T3 session over Wi-Fi ~10-20 s:
   run apply/revert detached and read the log after reconnect. Laptop total vs
-  clean baseline: 22 paths (9 SMBIOS + 5 user-mode + 6 disk + 2 MAC). Evidence:
+  clean baseline at this stage: 22 paths (9 SMBIOS + 5 user-mode + 6 disk +
+  2 MAC; superseded by the expanded + unified state below). Evidence:
   `runs/realhw/phase3/p3-p4apply-baseline-before.json`,
   `p3-p4revert-baseline-before.json`, `p3-diskpatch-baseline-before.json`.
   Matrix: `LAB-28` (Pass, laptop).
@@ -581,10 +583,70 @@ Rules for VM experiments:
   the adapter MAC) -> superseded by the `NetworkAddress` keyword layer above;
   `HwidNet` uninstalled from the work VM, not deployed to the laptop, kept in
   repo as artifact. Matrix: `LAB-29` (Fail/negative, VM).
-- Remaining Phase 4 gaps: raw pass-through disk serials (ATA IDENTIFY / SCSI VPD
-  0x80 / NVMe Identify), model strings, GPU, memory, dump analysis (`LAB-12`),
-  Verifier + 20-cycle runs for HwidDisk, laptop revert drill for HwidDisk,
-  seed unification across layers.
+- **Disk identity v2/v5 (2026-12-26, LAB-30 VM / LAB-31 laptop):** `HwidDisk`
+  also patches, in place and deterministically: `StorageDeviceProperty`
+  (serial -> 12-char Crockford token; VendorId/ProductId/ProductRevision ->
+  same-length field tokens), `StorageDeviceUniqueIdProperty` and
+  `StorageDeviceIdProperty` (`STORAGE_IDENTIFIER` walks: binary NAA/EUI
+  payloads derived byte-wise, top nibble kept; printable ASCII identifier runs
+  same-length derived), `StorageAdapter/DeviceProtocolSpecificProperty` NVMe
+  Identify Controller (SN/MN/FR), `IOCTL_SCSI_PASS_THROUGH(_DIRECT)` INQUIRY
+  (std vendor/product/revision, VPD 0x80 serial token, VPD 0x83 identifiers;
+  DIRECT probes+locks an MDL over the user buffer and leaves the user pointer
+  untouched), `IOCTL_ATA_PASS_THROUGH(_DIRECT)` IDENTIFY DEVICE (serial words
+  10-19, firmware 23-26, model 27-46 in ATA byte order). VM (arm64, seed
+  `phase4-disk-vm`): baseline diff vs `vm-disk-before.json` = 9 paths
+  (`disks[0].firmware/serialNumber`, `physicalDisks[0].friendlyName/model/
+  serialNumber/uniqueId`, `gpt[0].model/serialNumber/uniqueId`); probe
+  `lab/disk-probe.ps1` confirms StorageDeviceProperty, UniqueId, SCSI INQUIRY
+  std/VPD80/VPD83 (direct + buffered) patched; NVMe protocol-specific Identify
+  unsupported on the VM (err=1), ATA on NVMe err=50. Driver Verifier
+  `/standard /driver HwidDisk.sys` flags 0x001209bb: 10/10 reboot cycles OK
+  (svc Running, disk token stable, no bugcheck), `verifier /reset` -> flags 0.
+  Laptop (x64 v5, test-signed on laptop, hot-swapped via rename+copy):
+  StorageDeviceProperty/UniqueId/DeviceId patched (HDD binary NAA
+  `5000CCA8E6F401C1` -> `56E4F52813229371`, NVMe eui -> token), SCSI INQUIRY
+  std/VPD80/VPD83 direct + buffered patched on both disks, HDD ATA IDENTIFY
+  buffered + direct serial/fw/model patched (NVMe ATA returns err=50 as
+  expected). Expanded laptop disk surfaces = 18 paths (2 disks x
+  serial/firmware/model/friendlyName/UniqueId). Residual: `disks[i].model`
+  and `pnpDeviceId` (Win32_DiskDrive naming) unchanged; NVMe
+  ProtocolSpecific Identify also unsupported on this Windows stack (err=1).
+  Evidence: `runs/phase4/vm-disk2-after.json`,
+  `runs/phase4/vm-disk-verifier-cycles.log`,
+  `runs/realhw/phase3/p4-disk-probe{,-v3}.txt`, `p4-devid-probe*.txt`,
+  `p3-p4v5-baseline-before.json`. Matrix: `LAB-30` (VM), `LAB-31` (laptop).
+- **User-mode layer v2: all fixed NTFS volumes + GPU (LAB-32):** `HwidCtl`
+  patches the NTFS VBR serial (0x48, 8 bytes) of every fixed NTFS drive letter
+  (C:, D:, E:, ...) and adds a GPU layer: display-class PnP instances under
+  `HKLM\SYSTEM\CurrentControlSet\Enum\PCI\*` with `ClassGUID
+  "{4d36e968-e325-11ce-bfc1-08002be10318}"` whose `DeviceDesc`/`Mfg` become
+  derived 12-char Crockford tokens (changes `Win32_VideoController.Name` /
+  `AdapterCompatibility` live, journaled, reversible). VM selftest + apply +
+  restore OK (6 records incl. GPU). Laptop: `p4all` diff vs `p4disk2` =
+  exactly 6 paths (gpu name + adapterCompatibility, D:/E:
+  `volumes[i].serialNumber`, D:/E: `volumeBootSectors[i].serial64`); journal
+  8 records. Residual: GPU `DriverVersion`, `DriverDate`, `VideoProcessor`,
+  `PNPDeviceID` unchanged. Matrix: `LAB-32`.
+- **Unified seed (LAB-33):** master seed `laptop-master-20261226-d4c1e7a9`
+  is now used by all layers: SMBIOS UEFI config on the ESP
+  (`S:\EFI\hwidlab\smbios-config.txt` `seed=` line), `Services\HwidDisk\
+  Parameters\Seed`, `hwidctl apply --seed <master> --skip-arp` (journal seed =
+  master), `mac-spoof.ps1 apply -Seed <master>` (mac journal entries record
+  seed). After reboot: `p4unified` baseline diff vs the clean pre-Phase-3
+  baseline (`p3-before-baseline-before.json`) = 44 fields: **40 spoofed
+  identifier paths** (9 SMBIOS, 3 registry, 6 volumes, 18 disk, 2 GPU, 2 MAC)
+  + 2 volatile IPv4 fields + 2 unrelated OS fields (laptop took a Windows
+  update to build 26300.10251 / 26H2 during the session; not a spoof). All 40
+  identifiers also differ from the pre-unify state (`p4v5`; 42 diff = 40 +
+  2 IPv4). Future seeds must be this master. Evidence:
+  `runs/realhw/phase3/p3-p4unified-baseline-before.json`. Matrix: `LAB-33`.
+- Remaining gaps: `disks[i].model`/`pnpDeviceId`, GPU driver version/date,
+  VideoProcessor and PNPDeviceID, Bluetooth PAN MAC, NVMe protocol-specific
+  Identify not supported by this Windows stack, laptop HwidDisk revert drill
+  (VM revert + Verifier only), HwidDisk 20 plain cycles (10 Verifier cycles in
+  VM done), formal `LAB-12` dump run (kd.exe on VM minidumps done ad hoc
+  during LAB-29/30), `LAB-13`/`LAB-14` Phase 5 native regression.
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).

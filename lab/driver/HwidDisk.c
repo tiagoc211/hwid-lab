@@ -43,6 +43,7 @@ typedef struct _DEVICE_EXTENSION {
 #define HWIDDISK_PATCH_DEVICE_PROP   1u
 #define HWIDDISK_PATCH_UNIQUE_ID     2u
 #define HWIDDISK_PATCH_PROTOCOL_SPEC 3u
+#define HWIDDISK_PATCH_DEVICE_ID     4u
 
 typedef enum _HWIDDISK_PATCH_KIND {
     PatchScsiBuffered = 1,
@@ -234,6 +235,32 @@ static void HwidDiskFillDerived(const char *salt, const char *orig, ULONG origLe
     }
 }
 
+/* Fill out[0..n-1] with derived raw bytes from salt+orig (chained SHA-256). */
+static void HwidDiskFillBytes(const char *salt, const char *orig, ULONG origLen, u8 *out, ULONG n)
+{
+    static const char kPrefix[] = "hwidlab/disk-bytes/v1/";
+    u8 buf[HWIDDISK_HASH_MAX];
+    u8 digest[32];
+    u32 m = 0, i, done = 0;
+    const char *p;
+
+    for (p = kPrefix; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    for (p = salt; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    if (m < sizeof(buf) - 1) buf[m++] = ':';
+    for (p = g_Seed; *p && m < sizeof(buf) - 1; ++p) buf[m++] = (u8)*p;
+    if (m < sizeof(buf) - 1) buf[m++] = ':';
+    for (i = 0; i < origLen && m < sizeof(buf) - 1; ++i) buf[m++] = (u8)orig[i];
+    Sha256(buf, m, digest);
+    while (done < n) {
+        for (i = 0; i < 32 && done < n; ++i, ++done) out[done] = digest[i];
+        if (done < n) {
+            u8 prev[32];
+            RtlCopyMemory(prev, digest, 32);
+            Sha256(prev, 32, digest);
+        }
+    }
+}
+
 static ULONG HwidDiskStrLen(const char *s, ULONG maxLen)
 {
     ULONG n = 0;
@@ -344,14 +371,57 @@ static void HwidDiskPatchDescriptor(PVOID Buffer, ULONG Length)
     }
 }
 
+/* Parse a STORAGE_DEVICE_ID_DESCRIPTOR list (Version, Size, NumberOfIdentifiers,
+ * then STORAGE_IDENTIFIER entries: CodeSet ULONG, Type ULONG, IdentifierSize
+ * USHORT, NextOffset USHORT, Association ULONG, Identifier[idSize]) and derive
+ * binary (NAA/EUI) identifier payloads in place. */
+static void HwidDiskPatchIdentifierList(u8 *b, ULONG Length, ULONG off)
+{
+    ULONG count, cur, k;
+
+    if (off + 12 > Length) return;
+    count = *(ULONG *)(b + off + 8);
+    if (count > 64) return;
+    cur = off + 12;
+    for (k = 0; k < count; ++k) {
+        ULONG codeSet, type;
+        USHORT idSize, nextOff;
+        u8 *payload;
+        u8 derived[64];
+
+        if (cur + 16 > Length) return;
+        codeSet = *(ULONG *)(b + cur);
+        type = *(ULONG *)(b + cur + 4);
+        idSize = *(USHORT *)(b + cur + 8);
+        nextOff = *(USHORT *)(b + cur + 10);
+        payload = b + cur + 16;
+        if (idSize == 0 || cur + 16 + idSize > Length) return;
+        if (codeSet == 1 && idSize >= 4) {
+            /* binary designator (NAA type 3, EUI-64 type 2, ...): keep the top
+             * nibble of byte 0 (NAA format), derive the rest. */
+            ULONG n = idSize > sizeof(derived) ? sizeof(derived) : idSize;
+            HwidDiskFillBytes("uid-id", (const char *)payload, idSize, derived, n);
+            derived[0] = (u8)((payload[0] & 0xF0) | (derived[0] & 0x0F));
+            RtlCopyMemory(payload, derived, n);
+        }
+        UNREFERENCED_PARAMETER(type);
+        if (nextOff < 16) return;
+        cur += nextOff;
+    }
+}
+
 /* UniqueId / DeviceId descriptors: replace printable ASCII runs (>= 4 chars)
- * with same-length derived tokens. */
+ * with same-length derived tokens; also derive binary NAA/EUI identifiers. */
 static void HwidDiskPatchUniqueId(PVOID Buffer, ULONG Length)
 {
     u8 *b = (u8 *)Buffer;
     ULONG i = 0;
 
     if (b == NULL) return;
+    if (Length >= 28 && *(ULONG *)(b + 0) == 1) {
+        /* STORAGE_DEVICE_UNIQUE_IDENTIFIER: Version, Size, IdOffset, DeviceOffset */
+        HwidDiskPatchIdentifierList(b, Length, *(ULONG *)(b + 8));
+    }
     while (i < Length) {
         ULONG start = i;
         while (i < Length && b[i] >= 0x20 && b[i] <= 0x7E) i++;
@@ -447,7 +517,23 @@ static void HwidDiskPatchScsiInquiry(PVOID Data, ULONG Length, PUCHAR Cdb, UCHAR
             /* Unit serial number: canonical token, space padded to page length. */
             HwidDiskWriteSerialField((char *)d + 4, pageLen, (const char *)d + 4, pageLen);
         } else if (page == 0x83) {
-            /* Device identification: derive printable ASCII runs. */
+            /* Device identification page: descriptors of
+             * { codeSet, (assoc<<4)|type, reserved, len, payload... }.
+             * Derive binary NAA/EUI payloads structurally, then printable runs. */
+            ULONG off = 0;
+            while (off + 4 <= pageLen) {
+                UCHAR codeSet = d[4 + off];
+                UCHAR len = d[4 + off + 3];
+                if (len == 0 || off + 4 + len > pageLen) break;
+                if (codeSet == 1 && len >= 4) {
+                    u8 derived[64];
+                    ULONG n = len > sizeof(derived) ? sizeof(derived) : len;
+                    HwidDiskFillBytes("vpd83-id", (const char *)(d + 4 + off + 4), len, derived, n);
+                    derived[0] = (u8)((d[4 + off + 4] & 0xF0) | (derived[0] & 0x0F));
+                    RtlCopyMemory(d + 4 + off + 4, derived, n);
+                }
+                off += 4 + len;
+            }
             HwidDiskPatchUniqueId(d + 4, pageLen);
         }
     }
@@ -572,7 +658,7 @@ static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVO
 
     if (Context != NULL) {
         ULONG_PTR c = (ULONG_PTR)Context;
-        if (c <= HWIDDISK_PATCH_PROTOCOL_SPEC) {
+        if (c <= HWIDDISK_PATCH_DEVICE_ID) {
             PVOID sys = Irp->AssociatedIrp.SystemBuffer;
             ULONG len = (ULONG)Irp->IoStatus.Information;
             if (len > 0x100000) len = 0x100000;
@@ -583,6 +669,10 @@ static NTSTATUS HwidDiskPatchComplete(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVO
                     HwidDiskPatchUniqueId(sys, len);
                 } else if (c == HWIDDISK_PATCH_PROTOCOL_SPEC) {
                     HwidDiskPatchProtocolSpecific(sys, len);
+                } else if (c == HWIDDISK_PATCH_DEVICE_ID) {
+                    /* STORAGE_DEVICE_ID_DESCRIPTOR: identifiers start at +12 */
+                    HwidDiskPatchIdentifierList((u8 *)sys, len, 0);
+                    HwidDiskPatchUniqueId(sys, len);
                 }
             }
         } else {
@@ -623,8 +713,10 @@ static NTSTATUS HwidDiskDispatchControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             if (q->QueryType == PropertyStandardQuery) {
                 if (q->PropertyId == StorageDeviceProperty) {
                     completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_DEVICE_PROP;
-                } else if (q->PropertyId == StorageDeviceUniqueIdProperty || q->PropertyId == StorageDeviceIdProperty) {
+                } else if (q->PropertyId == StorageDeviceUniqueIdProperty) {
                     completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_UNIQUE_ID;
+                } else if (q->PropertyId == StorageDeviceIdProperty) {
+                    completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_DEVICE_ID;
                 } else if (q->PropertyId == StorageDeviceProtocolSpecificProperty ||
                            q->PropertyId == StorageAdapterProtocolSpecificProperty) {
                     completionContext = (PVOID)(ULONG_PTR)HWIDDISK_PATCH_PROTOCOL_SPEC;

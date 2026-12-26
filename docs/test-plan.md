@@ -1030,9 +1030,56 @@ Implemented as `lab/mac-spoof.ps1` (`apply|revert|status`; laptop + VM tested):
   the original MAC because NDIS caches the adapter MAC; it was uninstalled from
   the work VM and is not deployed. The `NetworkAddress` keyword changes the
   adapter MAC at the miniport, so every consumer sees the derived MAC.
-- Not yet: unified machine seed across layers (currently `phase4-net-laptop`),
-  Wi-Fi MAC persistence across a reboot not separately captured, raw disk
-  pass-through serials, model strings, GPU.
+
+### Disk identity v2/v5 — raw pass-through, model strings, UniqueId (Pass)
+
+`lab/driver/HwidDisk.c` v5 (x64) extends the serial patch to every disk identity
+surface, in place and deterministic: `StorageDeviceProperty` VendorId /
+ProductId / ProductRevision merged with same-length field tokens; `UniqueId`
+and `IdProperty` (`STORAGE_DEVICE_UNIQUE_IDENTIFIER` / `STORAGE_DEVICE_ID_DESCRIPTOR`
+walks: binary NAA/EUI payloads derived byte-wise with the top nibble kept,
+printable ASCII identifier runs same-length derived); NVMe Identify Controller
+(protocol-specific property SN/MN/FR; unsupported err=1 on this Windows stack);
+`IOCTL_SCSI_PASS_THROUGH(_DIRECT)` INQUIRY std/VPD 0x80 (serial token padded) /
+VPD 0x83 (identifiers) — the DIRECT path locks an MDL over the user buffer and
+never swaps the user pointer; `IOCTL_ATA_PASS_THROUGH(_DIRECT)` IDENTIFY DEVICE
+serial/firmware/model in ATA byte order.
+
+- VM (`LAB-30`): baseline diff vs `vm-disk-before.json` = 9 paths; probe
+  `lab/disk-probe.ps1` confirms the patched responses; Driver Verifier
+  `/standard /driver HwidDisk.sys` (flags 0x001209bb) 10/10 reboot cycles clean,
+  then `verifier /reset` -> flags 0. Evidence `runs/phase4/vm-disk2-after.json`,
+  `runs/phase4/vm-disk-verifier-cycles.log`.
+- Laptop (`LAB-31`, x64 v5 signed on device, hot-swapped by renaming the loaded
+  `HwidDisk.sys` and copying the signed image to the same path): 18 disk paths
+  on 2 disks; raw probes `runs/realhw/phase3/p4-disk-probe{,-v3}.txt`,
+  `p4-devid-probe*.txt`. Residual: Win32_DiskDrive `model`/`pnpDeviceId`
+  unchanged; NVMe protocol-specific Identify unsupported (err=1).
+- Matrix: `LAB-30` (VM), `LAB-31` (laptop Pass).
+
+### User-mode v2 — all fixed NTFS volumes + GPU (Pass, laptop)
+
+`HwidCtl` `LAB-32`: volume layer walks every fixed NTFS drive letter (C:, D:,
+E:) and patches the 8-byte VBR serial at 0x48; GPU layer walks display-class PnP
+instances under `Enum\PCI\*` (`ClassGUID {4d36e968-e325-11ce-bfc1-08002be10318}`)
+and derives `DeviceDesc` + `Mfg` 12-char tokens (changes
+`Win32_VideoController.Name` / `AdapterCompatibility` live; journaled). Laptop
+diff vs `p4disk2` baseline = exactly 6 paths (gpu name + adapterCompatibility,
+D:/E: `volumes[i].serialNumber`, D:/E: `volumeBootSectors[i].serial64`);
+journal 8 records. Residual: GPU DriverVersion/DriverDate/VideoProcessor/
+PNPDeviceID unchanged. Evidence `runs/realhw/phase3/p3-p4all-baseline-before.json`.
+
+### Unified seed (Pass, laptop)
+
+All layers share `laptop-master-20261226-d4c1e7a9`: ESP
+`\EFI\hwidlab\smbios-config.txt` `seed=`, `Services\HwidDisk\Parameters\Seed`,
+`hwidctl apply --seed <master> --skip-arp`, `mac-spoof.ps1 apply -Seed <master>`.
+After reboot: `p3-p4unified-baseline-before.json` vs the clean baseline
+`p3-before-baseline-before.json` = 44 fields = **40 spoofed identifier paths**
+(9 SMBIOS, 3 registry, 6 volumes, 18 disk, 2 GPU, 2 MAC) + 2 volatile IPv4 +
+2 unrelated Windows-update OS fields (26200/25H2 -> 26300/26H2). Matrix
+`LAB-33`. Note the laptop took a Windows feature update during this session
+(26200.9457 25H2 -> 26300.10251 26H2); that diff is environmental.
 
 ## Quick smoke suite (≈2 min)
 

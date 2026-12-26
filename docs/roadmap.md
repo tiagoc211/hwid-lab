@@ -312,6 +312,30 @@ LWF negative result.**
   adapter MAC; LWF OID interception alone does not change it). Uninstalled from
   the VM, not deployed to the laptop, kept in the repo as an artifact.
 
+**Progress (2026-12-26, later) — expanded disk + GPU + volumes + unified seed.**
+- `HwidDisk` v2/v5 (VM `LAB-30`, laptop `LAB-31`): also patches
+  `StorageDeviceProperty` vendor/product/revision strings, `UniqueId`/`IdProperty`
+  identifiers (binary NAA/EUI payloads + ASCII runs), NVMe Identify Controller
+  (protocol-specific property), SCSI INQUIRY std/VPD 0x80/VPD 0x83 (buffered +
+  direct), ATA IDENTIFY (buffered + direct). VM baseline diff = 9 paths; Driver
+  Verifier `/standard` 10/10 reboot cycles clean. Laptop: 18 disk paths
+  (serial, firmware, model, friendlyName, UniqueId on both disks; HDD binary
+  NAA `5000CCA8E6F401C1` -> `56E4F52813229371`), raw probes patched. Residual:
+  Win32_DiskDrive `model`/`pnpDeviceId`; NVMe protocol-specific Identify
+  returns err=1 on both VM and laptop (not supported by the stack).
+- `HwidCtl` v2 (`LAB-32`, laptop): VBR serial for every fixed NTFS volume
+  (C:, D:, E:) + GPU display PnP `DeviceDesc`/`Mfg` tokens (changes
+  Win32_VideoController Name/AdapterCompatibility). Diff vs previous = exactly
+  6 paths (D:/E: volumes + boot sectors, GPU name + AdapterCompatibility).
+- Unified seed (`LAB-33`): `laptop-master-20261226-d4c1e7a9` used by SMBIOS
+  ESP config, HwidDisk Parameters\Seed, hwidctl journal, mac-spoof journal.
+  Final baseline vs clean baseline: 40 spoofed identifier paths (9 SMBIOS +
+  3 registry + 6 volumes + 18 disk + 2 GPU + 2 MAC) + 2 volatile IPv4 + 2
+  unrelated Windows Update OS fields (build 26300.10251 / 26H2).
+- Remaining: `disks[i].model`/`pnpDeviceId`, GPU driverVersion/date/
+  VideoProcessor/PNPDeviceID, Bluetooth PAN MAC, HwidDisk laptop revert drill +
+  20-cycle run, formal `LAB-12`, Phase 5 `LAB-13`/`LAB-14`.
+
 ### Phase 5 — Native x64 target
 
 - The dedicated laptop is available. The [native regression cases](test-plan.md#lab-13--lab-14--native-x64-regression)
