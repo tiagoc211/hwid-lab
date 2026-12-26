@@ -31,8 +31,8 @@ HwidNet_CopyFiles = 12
 [HwidNet_Install]
 AddReg          = HwidNet_Install_Ndi
 CopyFiles       = HwidNet_CopyFiles
-Characteristics = 0x40028   ; NCF_LW_FILTER | NCF_HIDDEN | NCF_NOT_USER_REMOVABLE
-NetCfgInstanceId = "{7E5B2C1D-6F1B-4A0E-9C1D-2B8F3A4D5E60}"
+Characteristics = 0x40000   ; NCF_LW_FILTER
+NetCfgInstanceId = "{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}"
 
 [HwidNet_CopyFiles]
 HwidNet.sys
@@ -41,8 +41,8 @@ HwidNet.sys
 HKR, Ndi, Service,, "HwidNet"
 HKR, Ndi, CoServices, 0x00010000, "HwidNet"
 HKR, Ndi, HelpText,, "@%SystemRoot%\System32\drivers\HwidNet.sys,-1000"
-HKR, Ndi, FilterClass,, ms_medium_converter_128
-HKR, Ndi, FilterType, 0x00010001, 1
+HKR, Ndi, FilterClass,, compression
+HKR, Ndi, FilterType, 0x00010001, 2
 HKR, Ndi, FilterRunType, 0x00010001, 1
 HKR, Ndi\Interfaces, UpperRange,, "noupper"
 HKR, Ndi\Interfaces, LowerRange,, "nolower"
@@ -55,9 +55,10 @@ AddService = HwidNet, 0x00000002, HwidNet_ServiceInstall
 [HwidNet_ServiceInstall]
 DisplayName    = %HwidNet_Desc%
 ServiceType    = 1
-StartType      = 3
+StartType      = 1
 ErrorControl   = 1
 ServiceBinary  = %12%\HwidNet.sys
+LoadOrderGroup = NDIS
 
 [Strings]
 Provider = "HWID Lab"

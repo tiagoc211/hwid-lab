@@ -13,7 +13,7 @@ param(
     [string]$Seed = 'hwidnet-default',
     [string]$Service = 'HwidNet',
     [string]$ComponentId = 'HWID_HwidNet',
-    [string]$NetCfgGuid = '{7E5B2C1D-6F1B-4A0E-9C1D-2B8F3A4D5E60}',
+    [string]$NetCfgGuid = '{A4D1E7C2-3B58-4F6A-9E0D-1C2B3A4D5E6F}',
     [string]$Os = '10_GE_ARM64',
     [string]$Pfx = 'C:\ProgramData\hwidlab\driver\hwidlab-test.pfx',
     [string]$PfxPassword = 'hwidlab-test-signing'

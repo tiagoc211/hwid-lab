@@ -300,6 +300,45 @@ static VOID HwidNetCancelOidRequest(NDIS_HANDLE FilterModuleContext, PVOID Reque
     NdisFCancelOidRequest(ctx->FilterHandle, RequestId);
 }
 
+static NDIS_STATUS HwidNetSetModuleOptions(NDIS_HANDLE FilterModuleContext)
+{
+    UNREFERENCED_PARAMETER(FilterModuleContext);
+    return NDIS_STATUS_SUCCESS;
+}
+
+static VOID HwidNetDevicePnPEventNotify(NDIS_HANDLE FilterModuleContext, PNET_DEVICE_PNP_EVENT NetDevicePnPEvent)
+{
+    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    NdisFDevicePnPEventNotify(ctx->FilterHandle, NetDevicePnPEvent);
+}
+
+static NDIS_STATUS HwidNetNetPnPEvent(NDIS_HANDLE FilterModuleContext, PNET_PNP_EVENT_NOTIFICATION NetPnPEventNotification)
+{
+    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    return NdisFNetPnPEvent(ctx->FilterHandle, NetPnPEventNotification);
+}
+
+static VOID HwidNetStatus(NDIS_HANDLE FilterModuleContext, PNDIS_STATUS_INDICATION StatusIndication)
+{
+    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    NdisFIndicateStatus(ctx->FilterHandle, StatusIndication);
+}
+
+static VOID HwidNetCancelSend(NDIS_HANDLE FilterModuleContext, PVOID CancelId)
+{
+    PHWIDNET_CTX ctx = (PHWIDNET_CTX)FilterModuleContext;
+    NdisFCancelSendNetBufferLists(ctx->FilterHandle, CancelId);
+}
+
+static VOID HwidNetUnload(PDRIVER_OBJECT DriverObject)
+{
+    UNREFERENCED_PARAMETER(DriverObject);
+    if (g_FilterDriverHandle != NULL) {
+        NdisFDeregisterFilterDriver(g_FilterDriverHandle);
+        g_FilterDriverHandle = NULL;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DriverEntry
 // ---------------------------------------------------------------------------
@@ -317,10 +356,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     NdisZeroMemory(&ch, sizeof(ch));
     ch.Header.Type = NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS;
-    ch.Header.Revision = (UCHAR)3; /* NDIS_FILTER_DRIVER_CHARACTERISTICS_REVISION_3 (NDIS 6.80+ headers) */
-    ch.Header.Size = NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_3;
+    ch.Header.Revision = (UCHAR)2; /* NDIS_FILTER_CHARACTERISTICS_REVISION_2 */
+    ch.Header.Size = sizeof(NDIS_FILTER_DRIVER_CHARACTERISTICS);
     ch.MajorNdisVersion = 6;
-    ch.MinorNdisVersion = 84;
+    ch.MinorNdisVersion = NDIS_FILTER_MINOR_VERSION;
     ch.MajorDriverVersion = 1;
     ch.MinorDriverVersion = 0;
     ch.Flags = 0;
@@ -339,6 +378,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     ch.OidRequestHandler = HwidNetOidRequest;
     ch.OidRequestCompleteHandler = HwidNetOidRequestComplete;
     ch.CancelOidRequestHandler = HwidNetCancelOidRequest;
+    ch.SetFilterModuleOptionsHandler = HwidNetSetModuleOptions;
+    ch.DevicePnPEventNotifyHandler = HwidNetDevicePnPEventNotify;
+    ch.NetPnPEventHandler = HwidNetNetPnPEvent;
+    ch.StatusHandler = HwidNetStatus;
+    ch.CancelSendNetBufferListsHandler = HwidNetCancelSend;
+    DriverObject->DriverUnload = HwidNetUnload;
 
     status = NdisFRegisterFilterDriver(DriverObject, NULL, &ch, &g_FilterDriverHandle);
     HwidNetInitLog(2, (NTSTATUS)status);
