@@ -1,0 +1,65 @@
+; HwidNet.inf - NDIS 6 lightweight filter (HwidNet.sys) for hwid-lab Phase 4.
+; Install with: netcfg.exe -v -l HwidNet.inf -c s -i HWID_HwidNet
+; (lab/driver/install-hwidnet.ps1 does this from C:\ProgramData\hwidlab\driver\hwidnet-pkg)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = NetService
+ClassGUID   = {4D36E974-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+DriverVer   = 12/26/2026,1.0.0.0
+CatalogFile = HwidNet.cat
+
+[Manufacturer]
+%Provider% = HwidLab, NTarm64, NTamd64
+
+[HwidLab.NTarm64]
+%HwidNet_Desc% = HwidNet_Install, HWID_HwidNet
+
+[HwidLab.NTamd64]
+%HwidNet_Desc% = HwidNet_Install, HWID_HwidNet
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+HwidNet.sys = 1
+
+[DestinationDirs]
+HwidNet_CopyFiles = 12
+
+[HwidNet_Install]
+AddReg          = HwidNet_Install_Ndi
+CopyFiles       = HwidNet_CopyFiles
+Characteristics = 0x40028   ; NCF_LW_FILTER | NCF_HIDDEN | NCF_NOT_USER_REMOVABLE
+NetCfgInstanceId = "{7E5B2C1D-6F1B-4A0E-9C1D-2B8F3A4D5E60}"
+
+[HwidNet_CopyFiles]
+HwidNet.sys
+
+[HwidNet_Install_Ndi]
+HKR, Ndi, Service,, "HwidNet"
+HKR, Ndi, CoServices, 0x00010000, "HwidNet"
+HKR, Ndi, HelpText,, "@%SystemRoot%\System32\drivers\HwidNet.sys,-1000"
+HKR, Ndi, FilterClass,, ms_medium_converter_128
+HKR, Ndi, FilterType, 0x00010001, 1
+HKR, Ndi, FilterRunType, 0x00010001, 1
+HKR, Ndi\Interfaces, UpperRange,, "noupper"
+HKR, Ndi\Interfaces, LowerRange,, "nolower"
+; FilterMediaTypes omitted -> binds to all media types (ethernet, wlan, ...)
+HKR, Ndi, UnbindOnDetach, 0x00010001, 0
+
+[HwidNet_Install.Services]
+AddService = HwidNet, 0x00000002, HwidNet_ServiceInstall
+
+[HwidNet_ServiceInstall]
+DisplayName    = %HwidNet_Desc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\HwidNet.sys
+
+[Strings]
+Provider = "HWID Lab"
+HwidNet_Desc = "HWID Lab Network Filter"
+DiskName = "HWID Lab Net Filter Install Disk"
