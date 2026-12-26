@@ -14,10 +14,10 @@ CatalogFile = HwidNet.cat
 %Provider% = HwidLab, NTarm64, NTamd64
 
 [HwidLab.NTarm64]
-%HwidNet_Desc% = HwidNet_Install, HWID_HwidNet
+%HwidNet_Desc% = Install, HWID_HwidNet
 
 [HwidLab.NTamd64]
-%HwidNet_Desc% = HwidNet_Install, HWID_HwidNet
+%HwidNet_Desc% = Install, HWID_HwidNet
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -28,7 +28,7 @@ HwidNet.sys = 1
 [DestinationDirs]
 HwidNet_CopyFiles = 12
 
-[HwidNet_Install]
+[Install]
 AddReg          = HwidNet_Install_Ndi
 CopyFiles       = HwidNet_CopyFiles
 Characteristics = 0x40000   ; NCF_LW_FILTER
@@ -49,8 +49,9 @@ HKR, Ndi\Interfaces, LowerRange,, "nolower"
 ; FilterMediaTypes omitted -> binds to all media types (ethernet, wlan, ...)
 HKR, Ndi, UnbindOnDetach, 0x00010001, 0
 
-[HwidNet_Install.Services]
+[Install.Services]
 AddService = HwidNet, 0x00000002, HwidNet_ServiceInstall
+
 
 [HwidNet_ServiceInstall]
 DisplayName    = %HwidNet_Desc%
