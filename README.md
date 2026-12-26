@@ -266,23 +266,58 @@ Verifier (smoke + 10/10 cycles, no bug check, cleared on next boot); laptop x64
 smoke `SMOKE_OK=True` with its own test cert. Evidence:
 `runs/20261225T054421Z-hwidecho-smoke`, `runs/20261225T054510Z-hwidecho-cycles`,
 `runs/20261225T054943Z-hwidecho-verifier-smoke`,
-`runs/20261225T055017Z-hwidecho-verifier-cycles`. Still to do: identifier logic
-(disk serial, NIC MAC, GPU, memory), user-mode loader, crash-dump analysis
-(LAB-12), laptop cycles/Verifier. See [`docs/test-plan.md`](docs/test-plan.md)
-`LAB-09..12` and [`docs/roadmap.md`](docs/roadmap.md).
+`runs/20261225T055017Z-hwidecho-verifier-cycles`. See
+[`docs/test-plan.md`](docs/test-plan.md) `LAB-09..12` and
+[`docs/roadmap.md`](docs/roadmap.md).
 
-### Current identifier-layer state on the laptop (2026-12-25)
+### Disk-serial filter (`HwidDisk`) — first kernel identifier logic (2026-12-26)
 
-- UEFI SMBIOS layer: auto-patches every boot (9 baseline paths: UUID, system
+`lab/driver/HwidDisk.c` is a plain WDM **DiskDrive class upper filter**
+(`UpperFilters = partmgr,HwidDisk`; boot-start service `HwidDisk`), installed
+by `lab/driver/install-hwiddisk.ps1` (`install|uninstall|status`; a reboot
+attaches/detaches it) and built by `lab/driver/build-hwiddisk.ps1`. It
+intercepts `IRP_MJ_DEVICE_CONTROL` `IOCTL_STORAGE_QUERY_PROPERTY`
+(`StorageDeviceProperty`) responses and overwrites the serial string in the
+returned `STORAGE_DEVICE_DESCRIPTOR` in place with a stable derived token:
+`SHA-256("hwidlab/disk/v1/" + seed + ":" + original_serial_trimmed)` → first
+12 symbols over Crockford base32. Seed:
+`HKLM\SYSTEM\CurrentControlSet\Services\HwidDisk\Parameters\Seed` (REG_SZ).
+
+- **VM (ARM64, seed `phase4-disk-vm`):** after install + reboot exactly 3
+  baseline paths changed — `disks[0].serialNumber`, `gpt[0].serialNumber`,
+  `physicalDisks[0].serialNumber` → `Q939FXYXET5D` (= Python re-derivation);
+  uninstall + reboot → serial reverted, baseline diff 0.
+- **Laptop (HP OMEN x64, seed `phase4-disk-laptop`):** after install + reboot
+  exactly 6 paths changed — both disks × (Win32_DiskDrive, Get-Disk,
+  Get-PhysicalDisk) serials: HGST HDD → `6HQH5ASA72RF`, Samsung NVMe →
+  `N94TE828WKJ1` (= Python re-derivation). No other baseline path changed.
+- Evidence: VM `runs/phase4/vm-disk-before.json`, `vm-disk-after.json`,
+  `vm-disk-after2.json`, `vm-disk-reverted.json`, run logs
+  `runs/20261226T*`; laptop `runs/realhw/phase3/p3-diskpatch-baseline-before.json`.
+  Matrix: `LAB-27` (VM + laptop).
+- Not covered yet: raw pass-through serial reads (`IOCTL_ATA_PASS_THROUGH`
+  IDENTIFY DEVICE, `IOCTL_SCSI_PASS_THROUGH` INQUIRY VPD 0x80, NVMe Identify),
+  model/vendor strings, NIC MAC (NDIS), GPU, memory; the laptop revert cycle
+  (uninstall + reboot) was not run.
+
+### Current identifier-layer state on the laptop (2026-12-26)
+
+- UEFI SMBIOS layer: auto-patches every boot — 9 baseline paths (UUID, system
   serial, BIOS serial, SKU, family, baseboard serial, chassis serial, DIMM
   serial/part).
-- User-mode layer (persistent, journaled, no-ARP): 3 registry paths (MachineGuid,
-  HwProfileGuid, SQM MachineId) + C: NTFS volume boot-sector serial (mounted
-  serial updates after reboot) — 5 more baseline paths, 14 total vs the clean
-  baseline. `hwidctl.exe restore` undoes it; `-Step bootorder -Move after-bootmgr`
-  stops the SMBIOS auto-patch.
-- Not yet covered: disk serials, NIC MAC, GPU, memory (kernel driver logic),
+- User-mode layer (persistent, journaled, no-ARP): 3 registry paths
+  (MachineGuid, HwProfileGuid, SQM MachineId) + C: NTFS volume boot-sector
+  serial (mounted serial updates after reboot) — 5 paths.
+- Kernel disk-serial filter (`HwidDisk`, seed `phase4-disk-laptop`): 6 paths
+  (2 disks × `disks.serialNumber`, `gpt.serialNumber`,
+  `physicalDisks.serialNumber`).
+- Total vs the clean laptop baseline: **20 baseline paths**.
+- Not yet covered: NIC MAC, GPU, memory, raw pass-through disk serial reads;
   ARP is per-boot and off by default in the persistent layer.
+- Undo: `hwidctl.exe restore` (user-mode journal) + reboot; remove `HwidDisk`
+  from `UpperFilters` with `install-hwiddisk.ps1 -Action uninstall` + reboot;
+  `lab/laptop/phase3-realhw.ps1 -Step bootorder -Move after-bootmgr` + reboot
+  (SMBIOS). No firmware flash is written.
 
 ## How Secure Boot / test signing works here
 

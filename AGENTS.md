@@ -224,6 +224,34 @@ relay, signed with the laptop's own test cert (`trusted_root=True`,
 `trusted_publisher=True`, `signtool_rc=0`, `sig_status=Valid`), smoke
 `SMOKE_OK=True` (PING/ECHO OK, stop removes device, delete clean).
 
+Phase 4 disk-serial filter (`lab/driver/HwidDisk.c` + `build-hwiddisk.ps1` +
+`install-hwiddisk.ps1`):
+
+```sh
+# build (VM arm64; also x64 for the laptop: -Arch x64 -Out ...\HwidDisk-x64.sys)
+./vmctl push --vm work lab/driver/HwidDisk.c 'C:\ProgramData\hwidlab\driver\HwidDisk.c'
+./vmctl run-ps --vm work --timeout 300 --label build-hwiddisk lab/driver/build-hwiddisk.ps1
+# sign with the same local test cert (path parameter!)
+./vmctl run-ps --vm work --timeout 120 --label sign-hwiddisk lab/driver/sign-hwidecho.ps1 -- -Sys 'C:\ProgramData\hwidlab\driver\HwidDisk.sys'
+./vmctl capture-baseline --vm work --out runs/phase4/vm-disk-before.json
+./vmctl run-ps --vm work --timeout 120 --label install-hwiddisk lab/driver/install-hwiddisk.ps1 -- -Action install -Seed phase4-disk-vm
+# reboot (in-guest shutdown /r /t 0 /f, then start; first boot can take 60-90 s)
+./vmctl exec --vm work --timeout 20 -- cmd.exe /c "shutdown /r /t 0 /f"; sleep 10; ./vmctl start --vm work --timeout 300
+./vmctl capture-baseline --vm work --out runs/phase4/vm-disk-after2.json
+./vmctl diff-baseline runs/phase4/vm-disk-before.json runs/phase4/vm-disk-after2.json   # 3 serialNumber paths
+# revert: uninstall + reboot, diff should be 0
+./vmctl run-ps --vm work --timeout 120 --label uninstall-hwiddisk lab/driver/install-hwiddisk.ps1 -- -Action uninstall
+./vmctl exec --vm work --timeout 20 -- cmd.exe /c "shutdown /r /t 0 /f"; sleep 10; ./vmctl start --vm work --timeout 300
+```
+
+Result (2026-12-26): VM seed `phase4-disk-vm` → exactly `disks[0]`, `gpt[0]`,
+`physicalDisks[0]` serialNumber → `Q939FXYXET5D` (Python derivation matches);
+uninstall + reboot → reverted (diff 0). Laptop (x64 `HwidDisk-x64.sys` 10752 B
+cross-built in the VM, delivered via relay, signed on the laptop, seed
+`phase4-disk-laptop`): exactly 6 serial paths changed — HGST HDD
+`6HQH5ASA72RF`, Samsung NVMe `N94TE828WKJ1`. Laptop filter left active; laptop
+revert cycle not run.
+
 ### Work profiles (Secure Boot / test signing)
 
 UTM's QEMU backend has **no separate Secure Boot setting**: it boots its
@@ -373,10 +401,12 @@ Rules for VM experiments:
 
 ## 6. Evidence and test tracking
 
-- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-26`:
+- `lab/TestMatrix.csv` is the tracking sheet (cases `LAB-00..LAB-27`:
   `LAB-16..LAB-20` Phase 2 user-mode layer, `LAB-21..LAB-26` Phase 3
-  UEFI/SMBIOS, `LAB-07` updated). `LAB-16..LAB-19` and `LAB-07`, `LAB-21..LAB-23`,
-  `LAB-26` also have second rows targeted `Dedicated x64 laptop`.
+  UEFI/SMBIOS, `LAB-07` updated, `LAB-09..LAB-12` Phase 4 driver lab,
+  `LAB-27` Phase 4 disk-serial filter). `LAB-16..LAB-19`, `LAB-07`,
+  `LAB-21..LAB-23`, `LAB-26`, `LAB-09`, `LAB-27` also have second rows targeted
+  `Dedicated x64 laptop`.
   Keep the header exactly. Fill `Result` with `Pass`, `Partial`, `Fail`,
   `Blocked` or `Not run`, plus `Run UTC`, target label, OS build/revision,
   architecture, firmware/devices, security state, tool build, actual result and
@@ -492,6 +522,26 @@ Rules for VM experiments:
   `runs/20261225T054421Z-hwidecho-smoke`, `runs/20261225T054510Z-hwidecho-cycles`,
   `runs/20261225T054943Z-hwidecho-verifier-smoke`,
   `runs/20261225T055017Z-hwidecho-verifier-cycles`.
+- **Phase 4 disk-serial filter (2026-12-26):** `lab/driver/HwidDisk.c` (plain
+  WDM DiskDrive class upper filter `HwidDisk`; `install-hwiddisk.ps1`
+  `install|uninstall|status`; `build-hwiddisk.ps1`) patches
+  `STORAGE_DEVICE_DESCRIPTOR.SerialNumberOffset` in `IOCTL_STORAGE_QUERY_PROPERTY`
+  (`StorageDeviceProperty`) responses in place with
+  `Crockford32(SHA-256("hwidlab/disk/v1/" + seed + ":" + orig_trimmed), 12)`;
+  seed `HKLM\SYSTEM\CurrentControlSet\Services\HwidDisk\Parameters\Seed`.
+  VM (seed `phase4-disk-vm`): exactly 3 baseline paths changed
+  (`disks[0].serialNumber`, `gpt[0].serialNumber`, `physicalDisks[0].serialNumber`)
+  → `Q939FXYXET5D`; uninstall + reboot → reverted, diff 0. Laptop (seed
+  `phase4-disk-laptop`, x64 `HwidDisk-x64.sys` 10752 B, signed on laptop):
+  exactly 6 paths changed (both disks × the 3 serial surfaces): HGST HDD
+  `6HQH5ASA72RF`, Samsung NVMe `N94TE828WKJ1`; all other fields unchanged;
+  filter left active on the laptop (revert not run there). Laptop total vs
+  clean baseline: 9 SMBIOS + 5 user-mode + 6 disk = 20 paths. Evidence:
+  `runs/phase4/vm-disk-{before,after,after2,reverted}.json`, laptop
+  `runs/realhw/phase3/p3-diskpatch-baseline-before.json`. Matrix: `LAB-27`
+  (VM + laptop). Not yet: raw pass-through disk serials (ATA IDENTIFY / SCSI
+  VPD 0x80 / NVMe Identify), model strings, NIC MAC, GPU, memory, dump
+  analysis (`LAB-12`).
 - `vmctl` implements doctor/status/disk/logs/prune/clone-base/reset/start/stop/
   exec/run-ps/push/pull/health/capture-baseline/diff-baseline; 31 unit tests
   pass (`./.conda/bin/python -m pytest`).
@@ -696,3 +746,25 @@ Rules for VM experiments:
   start= demand`, starts, PINGs, stops, checks the open fails (error 2),
   deletes. Verifier: `verifier /standard /driver HwidEcho.sys`, reboot, run
   smoke/cycles, `verifier /reset`, reboot, `verifier /querysettings` → flags 0.
+- Phase 4 `HwidDisk` filter specifics: plain WDM (no WDF libs; include dirs
+  `Include\10.0.26100.0\km` and `...\shared` — `ntddstor.h` is in `shared`).
+  `DRIVER_ADD_DEVICE HwidDiskAddDevice;` prototypes it extern, so do not
+  define it `static` (C4211 with `/WX`). The upper filter attaches above the
+  disk FDOs for every disk: `CLASS\...\UpperFilters` = `partmgr,HwidDisk`;
+  install also needs the boot-start kernel service `HwidDisk` and
+  `Parameters\Seed` (REG_SZ). `sc delete` on the loaded service only marks it
+  for deletion; `sc create` fails until reboot, and the loaded `.sys` file is
+  locked — to deploy a new build: `-Action uninstall`, reboot,
+  build/sign/install, reboot (two reboots). Reading the seed: do NOT use
+  `RtlQueryRegistryValues(RTL_QUERY_REGISTRY_DIRECT)` without `DefaultLength`
+  (buffer stays unfilled → garbage seed; this produced a token
+  `TY1A72VXRWR3` instead of the expected `Q939FXYXET5D`); use
+  `ZwOpenKey`/`ZwQueryValueKey` (`KeyValuePartialInformation`, `REG_SZ`).
+  Descriptor patching: read `SerialNumberOffset` from the completed
+  `SystemBuffer`, NUL-terminate in place, write `min(12, origLen)` token
+  chars + NUL, never exceed the original string length. Seeds used so far:
+  VM `phase4-disk-vm` (token `Q939FXYXET5D`), laptop `phase4-disk-laptop`
+  (`6HQH5ASA72RF` HGST, `N94TE828WKJ1` Samsung NVMe). First boot after
+  installing the filter is noticeably slower (~60–90 s in the VM). Baseline
+  diff after install: exactly the serialNumber paths (`disks`, `gpt`,
+  `physicalDisks`); `uniqueId`/model unchanged.

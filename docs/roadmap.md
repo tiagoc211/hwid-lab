@@ -269,6 +269,27 @@ exposed by QEMU before Windows boots, verify it in-guest and prove recovery.
   loader for the eventual IOCTL interface, crash-dump capture/analysis, PnP
   sample/cycle + laptop verifier runs.
 
+**Progress (2026-12-26) — first kernel identifier logic: `HwidDisk` disk-serial
+filter.** `lab/driver/HwidDisk.c` (plain WDM DiskDrive class upper filter, boot
+service `HwidDisk`, installed via `install-hwiddisk.ps1`, built by
+`build-hwiddisk.ps1`). Intercepts `IOCTL_STORAGE_QUERY_PROPERTY`
+(`StorageDeviceProperty`) and patches `STORAGE_DEVICE_DESCRIPTOR.SerialNumberOffset`
+in place with `Crockford32(SHA-256("hwidlab/disk/v1/" + seed + ":" + orig), 12)`;
+seed in `Services\HwidDisk\Parameters\Seed`.
+- VM (seed `phase4-disk-vm`): after install + reboot exactly 3 baseline paths
+  changed (`disks[0]`, `gpt[0]`, `physicalDisks[0]` serialNumber) →
+  `Q939FXYXET5D` = Python re-derivation; uninstall + reboot → reverted, diff 0.
+- Laptop (seed `phase4-disk-laptop`): after install + reboot exactly 6 paths
+  changed (2 disks × the three serial surfaces): HGST `6HQH5ASA72RF`, NVMe
+  `N94TE828WKJ1` = Python re-derivation; all other baseline fields unchanged.
+  Laptop revert cycle not run (filter left active). Laptop total vs clean
+  baseline: 9 SMBIOS + 5 user-mode + 6 disk = 20 paths.
+- Matrix: `LAB-27` (VM + laptop). Evidence: `runs/phase4/vm-disk-*.json`,
+  laptop `runs/realhw/phase3/p3-diskpatch-baseline-before.json`.
+- Still to do: raw pass-through disk serials (ATA IDENTIFY / SCSI VPD 0x80 /
+  NVMe Identify), model strings, NIC MAC (NDIS), GPU, memory; dump analysis
+  (`LAB-12`).
+
 ### Phase 5 — Native x64 target
 
 - The dedicated laptop is available. The [native regression cases](test-plan.md#lab-13--lab-14--native-x64-regression)

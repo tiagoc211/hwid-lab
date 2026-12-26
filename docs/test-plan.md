@@ -911,6 +911,80 @@ initial shutdown wait.
   out of scope here. Disk serials, NIC MAC, GPU and other kernel-level
   identifiers are Phase 4/5 work.
 
+## Phase 4 — kernel identifier layer (`HwidDisk` disk-serial filter)
+
+`lab/driver/HwidDisk.c` is a plain WDM **DiskDrive class upper filter**
+(boot-start service `HwidDisk`; appended to
+`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4D36E967-E325-11CE-BFC1-08002BE10318}\UpperFilters`,
+normally `partmgr,HwidDisk`). `lab/driver/install-hwiddisk.ps1`
+(`install|uninstall|status`) copies `HwidDisk.sys` to
+`C:\Windows\System32\drivers`, creates the service, writes
+`HKLM\SYSTEM\CurrentControlSet\Services\HwidDisk\Parameters\Seed` (REG_SZ) and
+edits `UpperFilters`; a reboot attaches (or detaches, after `uninstall`) the
+filter from every disk. `lab/driver/build-hwiddisk.ps1 -Arch arm64|x64` builds
+it with MSVC + WDK `km`/`shared` includes (`ntddstor.h` is in `shared`);
+sign with `lab/driver/sign-hwidecho.ps1 -Sys C:\ProgramData\hwidlab\driver\HwidDisk.sys`
+(same local test cert `CN=HWID Lab Test Signing`, trusted in
+`LocalMachine\Root`).
+
+What it does: in `IRP_MJ_DEVICE_CONTROL` it spots
+`IOCTL_STORAGE_QUERY_PROPERTY` with `PropertyId == StorageDeviceProperty`
+(`QueryType == PropertyStandardQuery`) and installs a completion routine; when
+the lower disk stack completes it, it patches the response buffer
+(`STORAGE_DEVICE_DESCRIPTOR.SerialNumberOffset` string) in place with a stable
+token:
+
+    hash  = SHA-256("hwidlab/disk/v1/" + seed + ":" + original_serial_trimmed)
+    token = first 12 symbols of hash bytes & 31 over Crockford base32
+
+`original_serial_trimmed` strips leading/trailing spaces from the descriptor
+string; the token is written at the same offset, never past the original NUL.
+Same disk → same token every boot (seed + original serial). All other
+disk I/O passes through untouched (PnP/power pass-through, remove handling
+detaches and deletes the filter).
+
+Validated:
+
+| Target | Seed | Changed baseline paths | Token(s) | Revert check |
+|---|---|---|---|---|
+| VM ARM64 (`HWID Lab Work`) | `phase4-disk-vm` | exactly 3: `disks[0].serialNumber`, `gpt[0].serialNumber`, `physicalDisks[0].serialNumber` | `Q939FXYXET5D` (Python re-derivation matches) | uninstall + reboot → serial back to original, baseline diff 0 |
+| HP OMEN x64 laptop | `phase4-disk-laptop` | exactly 6: both disks × `disks.value[i].serialNumber`, `gpt.value[i].serialNumber`, `physicalDisks.value[i].serialNumber` | HGST HDD `6HQH5ASA72RF`, Samsung NVMe `N94TE828WKJ1` (Python re-derivation matches) | not run on the laptop (filter left active) |
+
+On the laptop the `Windows` view after the filter is: `Win32_DiskDrive.SerialNumber`,
+`Get-Disk | SerialNumber` and `Get-PhysicalDisk | SerialNumber` all equal the
+derived token for that disk; `UniqueId`, model, firmware, size, PNPDeviceID and
+all other baseline fields are unchanged. VM evidence:
+`runs/phase4/vm-disk-before.json`, `vm-disk-after.json` (first attempt, garbage
+seed — see below), `vm-disk-after2.json` (fixed, token `Q939FXYXET5D`),
+`vm-disk-reverted.json`; laptop evidence:
+`runs/realhw/phase3/p3-diskpatch-baseline-before.json`.
+
+Notes and gotchas:
+
+- Seed read: the first build used `RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,
+  L"HwidDisk\\Parameters", ...)` with `RTL_QUERY_REGISTRY_DIRECT` and no
+  `DefaultLength`; the buffer was not filled and the driver hashed garbage
+  (`TY1A72VXRWR3` instead of the expected `Q939FXYXET5D`). Fixed by using
+  explicit `ZwOpenKey`/`ZwQueryValueKey` (`KEY_VALUE_PARTIAL_INFORMATION`,
+  `REG_SZ` → ASCII). A temporary debug registry write (ANSI bytes written as
+  `REG_SZ`) was used to find the input used; the debug values were removed and
+  the leftover values deleted.
+- Replacing a loaded filter build: the running driver file and service cannot
+  be replaced in place. `install-hwiddisk.ps1 -Action uninstall` (removes it
+  from `UpperFilters`, `sc delete` marks the service for deletion, deletes the
+  `.sys` if unlocked), reboot, then build/sign/install the new build and reboot
+  again (two reboots per iteration).
+- `install-hwiddisk.ps1 -Action install` on an already-installed filter tries
+  `sc delete` + `sc create`, which fails with "marked for deletion" until the
+  next reboot — always uninstall + reboot before reinstalling.
+- The filter attaches to the boot disk too; first boot after install can take
+  noticeably longer (VM: ~60–90 s instead of ~30 s).
+- Not covered yet: raw pass-through disk commands (`IOCTL_ATA_PASS_THROUGH`
+  IDENTIFY DEVICE serial, `IOCTL_SCSI_PASS_THROUGH` INQUIRY VPD 0x80,
+  `IOCTL_STORAGE_QUERY_PROPERTY` `StorageDeviceProtocolSpecificProperty` /
+  NVMe Identify), `ProductId`/`VendorId` strings (model), memory DIMM data
+  beyond SMBIOS, NIC MAC (NDIS), GPU.
+
 ## Quick smoke suite (≈2 min)
 
 ```sh
